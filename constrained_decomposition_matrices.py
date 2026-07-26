@@ -113,6 +113,26 @@ def make_banded_spd(n: int, b: int, seed: int = 0, diag_boost: float = 5.0) -> n
     A += (diag_boost * (b + 1)) * np.eye(n)
     return 0.5 * (A + A.T)
 
+def make_banded_spd_bands(n: int, b: int, seed: int = 0, diag_boost: float = 5.0) -> np.ndarray:
+    """
+    Same matrix as make_banded_spd, but in O(n b) LOWER-BAND storage instead of a
+    dense n x n array: ab has shape (b+1, n) with ab[p, j] = A[j+p, j].
+
+    This is what makes the banded scaling sweep reach large n: the dense form
+    costs 8 n^2 bytes (0.5 GB at n=8000), while the band costs 8 n (b+1).
+    Uses the same rng draw order as make_banded_spd, so for a given seed the two
+    functions describe exactly the same matrix.
+    """
+    rng = np.random.default_rng(seed)
+    ab = np.zeros((b + 1, n), dtype=float)
+    for k in range(b + 1):
+        v = rng.standard_normal(n - k)
+        if k == 0:
+            ab[0] = v + diag_boost * (b + 1)
+        else:
+            ab[k, :n - k] = v
+    return ab
+
 def make_offdiag_pair_basis(n: int, pairs):
     mats = []
     for (i, j) in pairs:

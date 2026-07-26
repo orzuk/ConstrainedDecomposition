@@ -147,22 +147,68 @@ def _selected_inverse(d, dinv, ell, ddot=None, elldot=None):
 # ===========================================================================
 # 3.  banded objective: phi, gradient and Hessian-vector products in O(n b^2)
 # ===========================================================================
+def _blocks_from_bands(ab, n, b):
+    """
+    Block-tridiagonal blocks of a symmetric banded matrix given in lower-band
+    storage ab[p, j] = A[j+p, j], p = 0..b.  O(n b) work, no dense n x n array.
+    The tail block's padded diagonal is set to the identity.
+    """
+    N = int(np.ceil(n / b))
+    starts = np.arange(N) * b
+    Ad = np.zeros((N, b, b))
+    As = np.zeros((max(N - 1, 0), b, b))
+
+    for u in range(b):
+        for w in range(b):
+            p = abs(u - w)
+            row = starts + max(u, w)
+            col = starts + min(u, w)
+            ok = row < n
+            Ad[:, u, w] = np.where(ok, ab[p, np.clip(col, 0, n - 1)], 0.0)
+
+    if N * b > n:                                  # padding -> identity
+        q = n - starts[-1]
+        for t in range(q, b):
+            Ad[N - 1, t, t] = 1.0
+
+    for u in range(b):
+        for w in range(b):
+            p = b + u - w                          # offset of A[s+b+u, s+w]
+            if p > b:                              # outside the band
+                continue
+            row = starts[:N - 1] + b + u
+            col = starts[:N - 1] + w
+            ok = row < n
+            As[:, u, w] = np.where(ok, ab[p, np.clip(col, 0, n - 1)], 0.0)
+
+    return Ad, As
+
+
 class BandedObjective:
     """
     phi(x) = -log det(A - C(x)) and its derivatives, all in O(n b^2) per call.
 
     Requires A of half-bandwidth <= b and every D_k supported inside the band.
     After setup no dense n x n array is formed.
+
+    `A` is either a dense (n, n) array or, when bands=True, lower-band storage of
+    shape (b+1, n) with A[j+p, j] = A_bands[p, j] (see make_banded_spd_bands).
+    The band form keeps setup at O(n b) too, which is what allows large n.
     """
 
-    def __init__(self, A, basis: SymBasis, b):
+    def __init__(self, A, basis: SymBasis, b, bands=False):
         if not basis.is_sparse_coo():
             raise ValueError("BandedObjective requires a COO basis.")
         A = np.asarray(A, dtype=float)
-        n = A.shape[0]
-        if A.shape != (n, n):
-            raise ValueError("A must be square.")
         b = int(b)
+        if bands:
+            if A.shape[0] != b + 1:
+                raise ValueError(f"band storage must have {b+1} rows, got {A.shape[0]}")
+            n = A.shape[1]
+        else:
+            n = A.shape[0]
+            if A.shape != (n, n):
+                raise ValueError("A must be square.")
         bw = basis.max_bandwidth()
         if bw > b:
             raise ValueError(f"basis bandwidth {bw} exceeds b={b}")
@@ -174,19 +220,22 @@ class BandedObjective:
 
         # --- A in block storage; the padded diagonal is the identity, which
         #     decouples the padding (0 contribution to log det, no basis support)
-        self.Ad = np.zeros((self.N, b, b))
-        self.As = np.zeros((max(self.N - 1, 0), b, b))
-        for I in range(self.N):
-            s = I * b
-            e = min(s + b, n)
-            q = e - s
-            self.Ad[I, :q, :q] = A[s:e, s:e]
-            if q < b:                                  # padding -> identity
-                self.Ad[I, q:, q:] = np.eye(b - q)
-        for I in range(self.N - 1):
-            s = I * b
-            e0, e1 = min(s + 2 * b, n), min(s + b, n)
-            self.As[I, :max(e0 - s - b, 0), :e1 - s] = A[s + b:e0, s:e1]
+        if bands:
+            self.Ad, self.As = _blocks_from_bands(A, n, b)
+        else:
+            self.Ad = np.zeros((self.N, b, b))
+            self.As = np.zeros((max(self.N - 1, 0), b, b))
+            for I in range(self.N):
+                s = I * b
+                e = min(s + b, n)
+                q = e - s
+                self.Ad[I, :q, :q] = A[s:e, s:e]
+                if q < b:                              # padding -> identity
+                    self.Ad[I, q:, q:] = np.eye(b - q)
+            for I in range(self.N - 1):
+                s = I * b
+                e0, e1 = min(s + 2 * b, n), min(s + b, n)
+                self.As[I, :max(e0 - s - b, 0), :e1 - s] = A[s + b:e0, s:e1]
 
         # --- map every COO nonzero (i,j) to a flat slot in block storage -----
         rows = basis._all_rows
@@ -304,19 +353,25 @@ def constrained_decomposition_banded(A, basis: SymBasis, b, tol=1e-8, max_iter=1
                                      cg_tol=1e-6, cg_max_iter=200, newton_damping=0.0,
                                      armijo_alpha=1e-4, backtracking_factor=0.5,
                                      max_backtracks=60, initial_step=1.0,
-                                     x_init=None, return_dense=True, verbose=False):
+                                     x_init=None, bands=False, return_dense=True,
+                                     verbose=False):
     """
     Solve A = B^{-1} + C with C = C(x) in S, using Newton-CG entirely in banded
     arithmetic: O(n b^2) per objective evaluation and per CG iteration.
 
+    `A` is dense (n, n), or lower-band storage (b+1, n) when bands=True.
+
     Returns a dict with the same keys as the generic solver's output
     ("x", "B", "C", "info"); B and C are dense and are formed ONCE at the end
     (O(n^3) / O(n^2)), which is a one-time cost outside the iteration loop.
-    Pass return_dense=False to skip it when only scaling is being measured.
+    Pass return_dense=False to skip it: the whole run is then O(n b^2) in time
+    and O(n b) in memory, which is what allows large n.  The optimality
+    certificate info["final_max_abs_trace"] = max_k |tr(B D_k)| is still
+    reported, and it is exactly the statement that B lies in S^perp.
     """
     A = np.asarray(A, dtype=float)
-    n = A.shape[0]
-    obj = BandedObjective(A, basis, b)
+    n = A.shape[1] if bands else A.shape[0]
+    obj = BandedObjective(A, basis, b, bands=bands)
     m = basis.m
 
     x = np.zeros(m) if x_init is None else np.asarray(x_init, dtype=float).ravel().copy()

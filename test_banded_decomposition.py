@@ -85,5 +85,38 @@ for n, b in [(30, 1), (60, 2), (100, 3), (101, 2)]:
           np.abs(B - ref["B"]).max() / np.abs(ref["B"]).max(), 1e-6)
 
 print()
+print("=" * 74)
+print("C. band-storage input path (large-n mode) vs the dense-input path")
+print("=" * 74)
+from constrained_decomposition_matrices import make_banded_spd_bands
+from banded_decomposition import BandedObjective as _BO
+
+for n, b in [(20, 1), (37, 2), (60, 3), (61, 4), (100, 5)]:
+    A = make_banded_spd(n, b, seed=n, diag_boost=8.0)
+    ab = make_banded_spd_bands(n, b, seed=n, diag_boost=8.0)
+
+    # the band storage must describe exactly the same matrix
+    Aref = np.zeros((n, n))
+    for p in range(b + 1):
+        idx = np.arange(n - p)
+        Aref[idx + p, idx] = ab[p, :n - p]
+        Aref[idx, idx + p] = ab[p, :n - p]
+    print(f" n={n} b={b}")
+    check("band storage == dense matrix", np.abs(Aref - A).max(), 1e-13)
+
+    basis = make_banded_basis_coo(n, b, include_diag=False)
+    od, ob = _BO(A, basis, b), _BO(ab, basis, b, bands=True)
+    check("blocks from bands == blocks from dense",
+          max(np.abs(od.Ad - ob.Ad).max(), np.abs(od.As - ob.As).max()), 1e-13)
+
+    r1 = constrained_decomposition_banded(A, basis, b, tol=1e-10)
+    r2 = constrained_decomposition_banded(ab, basis, b, tol=1e-10, bands=True,
+                                          return_dense=False)
+    check("solution x identical to the dense-input path",
+          np.abs(r1["x"] - r2["x"]).max() / max(np.abs(r1["x"]).max(), 1e-300), 1e-10)
+    check("optimality certificate max_k |tr(B D_k)|",
+          float(r2["info"]["final_max_abs_trace"]), 1e-7)
+
+print()
 print("ALL PASS" if ok else "SOME TESTS FAILED")
 sys.exit(0 if ok else 1)

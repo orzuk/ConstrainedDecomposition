@@ -48,6 +48,7 @@ import pandas as pd
 import constrained_decomposition_demo as demo          # time_solve, solve_primal/_dual/_block_efficient
 from constrained_decomposition_matrices import (
     make_random_spd, make_offdiag_pair_basis, make_banded_basis_coo, make_banded_spd,
+    make_banded_spd_bands,
 )
 from constrained_decomposition_core import CholeskyBackend, spd_inverse
 from banded_decomposition import constrained_decomposition_banded
@@ -127,6 +128,11 @@ def build_example(example, n, seed, b=2, r=5, m=None):
         basis = make_banded_basis_coo(n, b=b, include_diag=False)
         return (A, basis, solve_banded, dict(b=b),
                 {"b": b, "m": getattr(basis, "m", np.nan)})
+    if example == "IVb":                     # banded, LARGE n: band storage end to end
+        A = make_banded_spd_bands(n, b=b, seed=seed, diag_boost=8.0)   # (b+1, n), O(n b)
+        basis = make_banded_basis_coo(n, b=b, include_diag=False)
+        return (A, basis, solve_banded, dict(b=b, bands=True, return_dense=False),
+                {"b": b, "m": getattr(basis, "m", np.nan)})
     if example == "IVg":                     # same problem via the GENERIC solver
         A = make_banded_spd(n, b=b, seed=seed, diag_boost=8.0)
         basis = make_banded_basis_coo(n, b=b, include_diag=False)
@@ -154,8 +160,13 @@ def measure_point(example, n, seed, b=2, r=5, m=None, k_lo=4, k_hi=12):
 
     sol, t_full = _timed(solve_fn, A, basis, kwargs)                # natural convergence
     iters = int(sol["info"].get("iters", 0)) or 1
-    B, C = sol["B"], sol["C"]
-    recon = float(np.linalg.norm(A - (spd_inverse(B) + C), ord="fro"))
+    if "B" in sol:
+        B, C = sol["B"], sol["C"]
+        recon = float(np.linalg.norm(A - (spd_inverse(B) + C), ord="fro"))
+    else:
+        # large-n mode: no dense B is formed, so use the optimality certificate
+        # max_k |tr(B D_k)| instead, which is exactly "B lies in S^perp".
+        recon = float(sol["info"].get("final_max_abs_trace", np.nan))
 
     _, t_lo = _timed(solve_fn, A, basis, kwargs, max_iter=k_lo, tol=0.0)
     _, t_hi = _timed(solve_fn, A, basis, kwargs, max_iter=k_hi, tol=0.0)
@@ -206,10 +217,11 @@ _LABELS = {"I": "Ex. I: dense, small $S$ (primal Newton)",
            "II": "Ex. II: dense, tridiag $S^\\perp$ (dual Newton-CG)",
            "III": "Ex. III: block-invariant (block-efficient)",
            "IV": "Ex. IV: banded, $O(nb^2)$ solver",
-           "IVg": "Ex. IV: banded, generic solver"}
-_REF_N = {"I": 3, "II": 3, "III": 0, "IV": 1, "IVg": 0}   # per-iteration n-slopes (Table 1)
-_COL = {"I": "C0", "II": "C1", "III": "C2", "IV": "C3", "IVg": "C7"}
-_ORDER = ["I", "II", "III", "IV", "IVg"]
+           "IVg": "Ex. IV: banded, generic solver",
+           "IVb": "Ex. IV: banded, $O(nb^2)$ solver, large $n$"}
+_REF_N = {"I": 3, "II": 3, "III": 0, "IV": 1, "IVg": 0, "IVb": 1}  # per-iter n-slopes (Table 1)
+_COL = {"I": "C0", "II": "C1", "III": "C2", "IV": "C3", "IVg": "C7", "IVb": "C4"}
+_ORDER = ["I", "II", "III", "IV", "IVb", "IVg"]
 
 
 def _fit_slope(x, y):
@@ -309,6 +321,8 @@ if __name__ == "__main__":
                     help="n values for the O(n^3) dense examples I, II.")
     ap.add_argument("--n-cheap", default="500,1000,2000,4000,8000",
                     help="n values for the cheap examples III (flat) and IV (banded).")
+    ap.add_argument("--n-huge", default="8000,16000,32000,64000,128000",
+                    help="n values for Ex. IVb (banded, band storage, no dense output).")
     ap.add_argument("--m-list", default="2,4,8,16,32,64", help="m values for the m-sweep (Ex. I).")
     ap.add_argument("--m-sweep-n", type=int, default=1200, help="fixed n for the m-sweep.")
     ap.add_argument("--seeds", default="0,1,2")
@@ -327,9 +341,12 @@ if __name__ == "__main__":
 
     if not args.plot_only and args.mode in ("n", "both"):
         n_dense, n_cheap = _ints(args.n_dense), _ints(args.n_cheap)
+        n_huge = _ints(args.n_huge)
         grid = []
         for ex in exs:
-            for n in (n_dense if ex in ("I", "II") else n_cheap):
+            grid_for_ex = (n_dense if ex in ("I", "II")
+                           else n_huge if ex == "IVb" else n_cheap)
+            for n in grid_for_ex:
                 for s in seeds:
                     grid.append((ex, n, s, {"b": args.bandwidth}))
         print(f"== n-sweep: {len(grid)} points x3 solves ==", flush=True)
