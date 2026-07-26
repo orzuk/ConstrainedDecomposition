@@ -30,15 +30,54 @@
 #          "before" curve. It is ~n^2.6 per iteration, so keep its n grid small
 #          or it will dominate the whole benchmark.
 
-set -e
 PHASE="${1:-main}"
 
 # --- HUJI cluster paths (same as run_demo.sh; edit if your setup differs) ---
 VENV="/sci/labs/orzuk/orzuk/my-python-venv/bin/activate"
 WORKDIR="/sci/labs/orzuk/orzuk/github/ConstrainedDecomposition"
 
-source "$VENV"
-cd "$WORKDIR" || { echo "workdir not found: $WORKDIR"; exit 1; }
+# Diagnostics FIRST, and no `set -e` until after the environment is resolved.
+# A previous version sourced the venv before echoing anything and ran under
+# `set -e`, so a missing venv killed the job with no output at all.
+echo "host=$(hostname)  phase=$PHASE  start=$(date)"
+echo "pwd=$(pwd)"
+
+if [ -d "$WORKDIR" ]; then
+    cd "$WORKDIR" || { echo "FATAL: cannot cd to $WORKDIR"; exit 1; }
+else
+    SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    echo "WARNING: $WORKDIR not found -- using the script's own directory $SELF_DIR"
+    cd "$SELF_DIR" || { echo "FATAL: cannot cd to $SELF_DIR"; exit 1; }
+fi
+echo "workdir=$(pwd)"
+
+# --- resolve a python that actually exists -------------------------------
+# In a non-interactive SLURM job conda's `base` is usually NOT initialised, so
+# bare `python` may not be on PATH even though it works in a login shell.
+if [ -f "$VENV" ]; then
+    echo "activating venv: $VENV"
+    # shellcheck disable=SC1090
+    source "$VENV"
+else
+    echo "WARNING: venv not found at $VENV -- falling back to system python"
+fi
+
+PY="$(command -v python3 || command -v python)"
+if [ -z "$PY" ]; then
+    echo "FATAL: no python3/python on PATH. PATH=$PATH"; exit 1
+fi
+echo "python=$PY  ($($PY --version 2>&1))"
+
+# --- preflight: fail loudly here rather than silently later --------------
+if ! $PY -c "import numpy, pandas, scipy, matplotlib" 2>&1; then
+    echo "FATAL: missing a required package in $PY"; exit 1
+fi
+if ! $PY -c "import banded_decomposition, scaling_benchmark" 2>&1; then
+    echo "FATAL: cannot import the benchmark modules from $(pwd)"
+    echo "       (did you git pull? banded_decomposition.py must be present)"
+    exit 1
+fi
+echo "preflight OK"
 
 # --- single-threaded BLAS => clean asymptotic slopes (fixed thread count) ---
 export SCALING_THREADS=1
@@ -47,33 +86,34 @@ export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
 
+set -e
 OUT=scaling_outputs
-echo "host=$(hostname)  phase=$PHASE  start=$(date)"
+mkdir -p "$OUT"
 
 case "$PHASE" in
   main)
-    python scaling_benchmark.py --mode n --examples I,II,III,IV \
+    "$PY" scaling_benchmark.py --mode n --examples I,II,III,IV \
         --n-dense 250,500,1000,1500,2000,3000 \
         --n-cheap 500,1000,2000,4000,8000 \
         --seeds 0,1,2 --bandwidth 2 --outdir "$OUT"
     ;;
   huge)
-    python scaling_benchmark.py --mode n --examples IVb \
+    "$PY" scaling_benchmark.py --mode n --examples IVb \
         --n-huge 4000,8000,16000,32000,64000,128000,256000 \
         --seeds 0,1,2 --bandwidth 2 --outdir "$OUT"
     ;;
   gen)
-    python scaling_benchmark.py --mode n --examples IVg \
+    "$PY" scaling_benchmark.py --mode n --examples IVg \
         --n-cheap 500,1000,2000,4000 \
         --seeds 0,1,2 --bandwidth 2 --outdir "$OUT"
     ;;
   m)
-    python scaling_benchmark.py --mode m \
+    "$PY" scaling_benchmark.py --mode m \
         --m-list 2,4,8,16,32,64,128 --m-sweep-n 1200 \
         --seeds 0,1,2 --outdir "$OUT"
     ;;
   plot)
-    python scaling_benchmark.py --plot-only --outdir "$OUT"
+    "$PY" scaling_benchmark.py --plot-only --outdir "$OUT"
     ;;
   *)
     echo "unknown phase: $PHASE (expected main|huge|gen|m|plot)"; exit 1
@@ -81,3 +121,6 @@ case "$PHASE" in
 esac
 
 echo "done=$(date)"
+echo "--- outputs in $(pwd)/$OUT ---"
+ls -la "$OUT" || echo "NO OUTPUT DIRECTORY -- the sweep wrote nothing"
+echo "run:  $PY analyze_scaling.py --outdir $OUT"
