@@ -50,8 +50,15 @@ from constrained_decomposition_matrices import (
     make_random_spd, make_offdiag_pair_basis, make_banded_basis_coo, make_banded_spd,
 )
 from constrained_decomposition_core import CholeskyBackend, spd_inverse
+from banded_decomposition import constrained_decomposition_banded
 
 demo.verbose = False   # silence per-iteration solver logging during the sweep
+
+
+def solve_banded(A, basis, b=2, **kwargs):
+    """Adapter so the O(n b^2) banded solver matches the solve_fn(A, basis, **kw) API."""
+    kwargs.pop("method", None)
+    return constrained_decomposition_banded(A, basis, b, **kwargs)
 
 
 # -----------------------------------------------------------------------------
@@ -115,7 +122,12 @@ def build_example(example, n, seed, b=2, r=5, m=None):
     if example == "III":                     # block-exchangeable, block-efficient
         A, blocks, active = _build_block_group(n, r=r, seed=seed)
         return A, None, demo.solve_block_efficient, dict(blocks=blocks, active_blocks=active), {"r": r, "m_G": len(active)}
-    if example == "IV":                      # banded A and S, primal Newton-CG
+    if example == "IV":                      # banded A and S, O(n b^2) banded Newton-CG
+        A = make_banded_spd(n, b=b, seed=seed, diag_boost=8.0)
+        basis = make_banded_basis_coo(n, b=b, include_diag=False)
+        return (A, basis, solve_banded, dict(b=b),
+                {"b": b, "m": getattr(basis, "m", np.nan)})
+    if example == "IVg":                     # same problem via the GENERIC solver
         A = make_banded_spd(n, b=b, seed=seed, diag_boost=8.0)
         basis = make_banded_basis_coo(n, b=b, include_diag=False)
         return (A, basis, demo.solve_primal,
@@ -193,9 +205,11 @@ def sweep(grid, out_csv, k_lo=4, k_hi=12):
 _LABELS = {"I": "Ex. I: dense, small $S$ (primal Newton)",
            "II": "Ex. II: dense, tridiag $S^\\perp$ (dual Newton-CG)",
            "III": "Ex. III: block-invariant (block-efficient)",
-           "IV": "Ex. IV: banded (Newton-CG)"}
-_REF_N = {"I": 3, "II": 3, "III": 0, "IV": 1}      # per-iteration n-slopes (Table 1)
-_COL = {"I": "C0", "II": "C1", "III": "C2", "IV": "C3"}
+           "IV": "Ex. IV: banded, $O(nb^2)$ solver",
+           "IVg": "Ex. IV: banded, generic solver"}
+_REF_N = {"I": 3, "II": 3, "III": 0, "IV": 1, "IVg": 0}   # per-iteration n-slopes (Table 1)
+_COL = {"I": "C0", "II": "C1", "III": "C2", "IV": "C3", "IVg": "C7"}
+_ORDER = ["I", "II", "III", "IV", "IVg"]
 
 
 def _fit_slope(x, y):
@@ -218,7 +232,7 @@ def plot_vs_n(df, out_pdf):
 
     # LEFT: per-iteration structural cost (isolated) -- validates Table 1
     ax = axes[0]
-    for ex in ["I", "II", "III", "IV"]:
+    for ex in _ORDER:
         d = df[df["example"] == ex]
         if d.empty:
             continue
@@ -238,7 +252,7 @@ def plot_vs_n(df, out_pdf):
 
     # RIGHT: end-to-end runtime and the one-time O(n^2) output floor
     ax = axes[1]
-    for ex in ["I", "II", "III", "IV"]:
+    for ex in _ORDER:
         d = df[df["example"] == ex]
         if d.empty:
             continue
