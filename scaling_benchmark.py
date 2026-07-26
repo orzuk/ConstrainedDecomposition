@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""
+scaling_benchmark.py
+====================
+Runtime-scaling benchmark for the four algebraic decomposition examples of the
+paper (Appendix A / Table 2), producing the log-log runtime-vs-n (and vs-m)
+plots requested by Referee #2 to validate the per-iteration complexity of
+Table 1.
+
+Reuses the existing code base (no solver reimplemented):
+  - solvers ............ constrained_decomposition_core (via the demo wrappers)
+  - matrix builders .... constrained_decomposition_matrices
+  - timing/solve glue .. constrained_decomposition_demo (time_solve, solve_*)
+
+Measurement.  End-to-end wall-clock is  T(n) = (one-time setup + dense B,C
+output, ~O(n^2)) + iters * (per-iteration structural cost of Table 1).  For the
+banded/group examples the O(n^2) output floor dominates and masks the
+per-iteration rate.  We therefore isolate the per-iteration cost by DIFFERENCING:
+run the same solve capped at k_lo and k_hi iterations (tol=0 forces exactly k),
+so  per_iter = (T(k_hi) - T(k_lo)) / (k_hi - k_lo)  cancels the constant floor,
+and  floor = T(k_lo) - k_lo * per_iter  recovers the one-time cost.  No changes
+to the core solver are needed.
+
+Examples (matching the paper):
+  I   dense A, small fixed S            primal exact-Newton     per-iter Theta(n^3)
+  II  dense A, tridiagonal S^perp       dual   Newton-CG        per-iter Theta(n^3)
+  III block-exchangeable (r blocks)     block-efficient         per-iter Theta(r^3) (flat in n)
+  IV  banded A and S (bandwidth b)      primal Newton-CG        per-iter Theta(n b^2)
+
+Usage (see run_scaling.sh for the cluster):
+  python scaling_benchmark.py --mode n    --outdir scaling_outputs
+  python scaling_benchmark.py --mode m    --outdir scaling_outputs
+  python scaling_benchmark.py --plot-only --outdir scaling_outputs
+"""
+
+# --- fix BLAS thread count BEFORE numpy is imported (clean asymptotic slopes) ---
+import os
+_THREADS = os.environ.get("SCALING_THREADS", "1")
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+           "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_v, _THREADS)
+
+import argparse
+import numpy as np
+import pandas as pd
+
+# --- reuse existing code base -------------------------------------------------
+import constrained_decomposition_demo as demo          # time_solve, solve_primal/_dual/_block_efficient
+from constrained_decomposition_matrices import (
+    make_random_spd, make_offdiag_pair_basis, make_banded_basis_coo, make_banded_spd,
+)
+from constrained_decomposition_core import CholeskyBackend, spd_inverse
+
+demo.verbose = False   # silence per-iteration solver logging during the sweep
+
+
+# -----------------------------------------------------------------------------
+# Example III construction (block-exchangeable SPD), replicated from the demo's
+# __main__ so the block-efficient solver sees the same well-conditioned input.
+# -----------------------------------------------------------------------------
+def _build_block_group(n, r=5, seed=42):
+    base = n // r
+    rem = n % r
+    sizes = [base] * r
+    for i in range(rem):
+        sizes[i] += 1
+    if rem == 0 and base > 1:               # break perfect symmetry (conditioning)
+        sizes[0] += 1
+        sizes[-1] -= 1
+    blocks, start = [], 0
+    for sz in sizes:
+        blocks.append(list(range(start, start + sz)))
+        start += sz
+
+    max_bs = max(sizes)
+    within_val = 0.1 / max(max_bs - 1, 1)
+    cross_val = 0.3 / max(n - max_bs, 1)
+    diag_mult = [1.0, 1.2, 1.0, 1.2, 1.0]
+    A = np.full((n, n), cross_val)           # cross-block value everywhere
+    for blk in blocks:                       # override within-block entries
+        idx = np.asarray(blk)
+        A[np.ix_(idx, idx)] = within_val
+    for bi, blk in enumerate(blocks):        # override diagonal (per-block value)
+        idx = np.asarray(blk)
+        A[idx, idx] = diag_mult[bi % len(diag_mult)]
+    active_diag = [(i, i) for i in range(r)]
+    all_cross = [(i, j) for i in range(r) for j in range(i + 1, r)]
+    inactive = [(0, r - 1), (1, r - 1)]
+    active = active_diag + [p for p in all_cross if p not in inactive]
+    return A, blocks, active
+
+
+# -----------------------------------------------------------------------------
+# Build (A, basis, solve_fn, solve_kwargs, dims) for an example.  Reused across
+# the full and iteration-capped solves so all runs use identical inputs.
+# -----------------------------------------------------------------------------
+def build_example(example, n, seed, b=2, r=5, m=None):
+    if example == "I":                       # dense, small fixed S, exact Newton
+        A = make_random_spd(n, seed=seed)
+        if m is None:
+            pairs = [(0, 1), (1, 2), (2, 3), (0, 3), (5, 7)]
+        else:                                # m-sweep: m distinct random off-diag pairs
+            rng = np.random.default_rng(1000 + seed)
+            seen, pairs = set(), []
+            while len(pairs) < m:
+                i, j = sorted(int(v) for v in rng.integers(0, n, size=2))
+                if i != j and (i, j) not in seen:
+                    seen.add((i, j)); pairs.append((i, j))
+        basis = make_offdiag_pair_basis(n, pairs=pairs)
+        return A, basis, demo.solve_primal, dict(method="newton", auto_newton_cg=False), {"m": len(pairs)}
+    if example == "II":                      # dense, tridiagonal S^perp, dual Newton-CG
+        A = make_random_spd(n, seed=seed)
+        bp = make_banded_basis_coo(n, b=1, include_diag=True)
+        return A, None, demo.solve_dual, dict(basis_perp=bp, method="newton-cg"), {"m_perp": getattr(bp, "m", np.nan)}
+    if example == "III":                     # block-exchangeable, block-efficient
+        A, blocks, active = _build_block_group(n, r=r, seed=seed)
+        return A, None, demo.solve_block_efficient, dict(blocks=blocks, active_blocks=active), {"r": r, "m_G": len(active)}
+    if example == "IV":                      # banded A and S, primal Newton-CG
+        A = make_banded_spd(n, b=b, seed=seed, diag_boost=8.0)
+        basis = make_banded_basis_coo(n, b=b, include_diag=False)
+        return (A, basis, demo.solve_primal,
+                dict(method="newton-cg", cholesky_backend=CholeskyBackend("banded", bandwidth=b)),
+                {"b": b, "m": getattr(basis, "m", np.nan)})
+    raise ValueError(f"unknown example {example}")
+
+
+def _timed(solve_fn, A, basis, kwargs, max_iter=None, tol=None):
+    kw = dict(kwargs)
+    if max_iter is not None:
+        kw["max_iter"] = max_iter
+    if tol is not None:
+        kw["tol"] = tol
+    return demo.time_solve(solve_fn, A, basis, **kw)
+
+
+# -----------------------------------------------------------------------------
+# One data point: full solve (total time + recon + iters), plus two capped
+# solves to isolate per-iteration cost and the one-time floor by differencing.
+# -----------------------------------------------------------------------------
+def measure_point(example, n, seed, b=2, r=5, m=None, k_lo=4, k_hi=12):
+    A, basis, solve_fn, kwargs, dims = build_example(example, n, seed, b=b, r=r, m=m)
+
+    sol, t_full = _timed(solve_fn, A, basis, kwargs)                # natural convergence
+    iters = int(sol["info"].get("iters", 0)) or 1
+    B, C = sol["B"], sol["C"]
+    recon = float(np.linalg.norm(A - (spd_inverse(B) + C), ord="fro"))
+
+    _, t_lo = _timed(solve_fn, A, basis, kwargs, max_iter=k_lo, tol=0.0)
+    _, t_hi = _timed(solve_fn, A, basis, kwargs, max_iter=k_hi, tol=0.0)
+    per_iter = (t_hi - t_lo) / max(k_hi - k_lo, 1)
+    floor = max(t_lo - k_lo * per_iter, 0.0)                        # one-time setup + dense output
+
+    rec = {"example": example, "n": int(n), "seed": int(seed),
+           "time_total": float(t_full), "iters": iters,
+           "time_per_iter": float(per_iter), "time_floor": float(floor),
+           "recon": recon, "threads": int(_THREADS)}
+    rec.update(dims)
+    return rec
+
+
+# -----------------------------------------------------------------------------
+# Sweep with a resumable CSV cache (incremental save after each point).
+# grid entries are (example, n, seed, kwargs) with kwargs in {"b":...}/{"m":...}.
+# -----------------------------------------------------------------------------
+def _mval(r):
+    mm = r.get("m", None)
+    if mm is None or (isinstance(mm, float) and np.isnan(mm)):
+        return -1
+    return int(mm)
+
+
+def sweep(grid, out_csv, k_lo=4, k_hi=12):
+    rows = pd.read_csv(out_csv).to_dict("records") if os.path.exists(out_csv) else []
+    done = {(r["example"], int(r["n"]), int(r["seed"]), _mval(r)) for r in rows}
+    for ex, n, seed, kw in grid:
+        mm = kw.get("m", None)
+        key = (ex, int(n), int(seed), int(mm) if mm is not None else -1)
+        if key in done:
+            continue
+        rec = measure_point(ex, n, seed, k_lo=k_lo, k_hi=k_hi, **kw)
+        rows.append(rec)
+        pd.DataFrame(rows).to_csv(out_csv, index=False)            # incremental save
+        print(f"[{ex}] n={n:>6} m={rec.get('m', '-')} seed={seed}  "
+              f"total={rec['time_total']:8.3f}s  iters={rec['iters']:>3}  "
+              f"per_iter={rec['time_per_iter']:9.5f}s  floor={rec['time_floor']:8.4f}s  "
+              f"recon={rec['recon']:.1e}", flush=True)
+    return pd.DataFrame(rows)
+
+
+# -----------------------------------------------------------------------------
+# Plotting
+# -----------------------------------------------------------------------------
+_LABELS = {"I": "Ex. I: dense, small $S$ (primal Newton)",
+           "II": "Ex. II: dense, tridiag $S^\\perp$ (dual Newton-CG)",
+           "III": "Ex. III: block-invariant (block-efficient)",
+           "IV": "Ex. IV: banded (Newton-CG)"}
+_REF_N = {"I": 3, "II": 3, "III": 0, "IV": 1}      # per-iteration n-slopes (Table 1)
+_COL = {"I": "C0", "II": "C1", "III": "C2", "IV": "C3"}
+
+
+def _fit_slope(x, y):
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    good = (x > 0) & (y > 0)
+    if good.sum() < 2:
+        return np.nan
+    half = x[good] >= np.median(x[good])           # fit on the large-size half
+    xf, yf = np.log(x[good][half]), np.log(y[good][half])
+    return float(np.polyfit(xf, yf, 1)[0]) if len(xf) >= 2 else np.nan
+
+
+def plot_vs_n(df, out_pdf):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    matplotlib.rcParams["mathtext.fontset"] = "cm"
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.7))
+
+    # LEFT: per-iteration structural cost (isolated) -- validates Table 1
+    ax = axes[0]
+    for ex in ["I", "II", "III", "IV"]:
+        d = df[df["example"] == ex]
+        if d.empty:
+            continue
+        g = d.groupby("n")["time_per_iter"].median().sort_index()
+        ns, ts = g.index.values, np.maximum(g.values, 1e-9)
+        ax.loglog(ns, ts, "o-", color=_COL[ex], label=_LABELS[ex])
+        s = _fit_slope(ns, ts)
+        if _REF_N[ex] > 0 and len(ns) >= 2:
+            anchor = ts[len(ts) // 2] / (ns[len(ns) // 2] ** _REF_N[ex])
+            ax.loglog(ns, anchor * ns ** _REF_N[ex], "--", color=_COL[ex], alpha=0.4)
+        ax.annotate(f"{ex}: fit {s:.2f} (Table 1: {_REF_N[ex]})",
+                    xy=(ns[-1], ts[-1]), fontsize=7, color=_COL[ex])
+    ax.set_xlabel("$n$"); ax.set_ylabel("seconds / iteration")
+    ax.set_title("Per-iteration structural cost (Table 1)")
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize=8, loc="upper left")
+
+    # RIGHT: end-to-end runtime and the one-time O(n^2) output floor
+    ax = axes[1]
+    for ex in ["I", "II", "III", "IV"]:
+        d = df[df["example"] == ex]
+        if d.empty:
+            continue
+        gt = d.groupby("n")["time_total"].median().sort_index()
+        gf = d.groupby("n")["time_floor"].median().sort_index()
+        ax.loglog(gt.index.values, gt.values, "o-", color=_COL[ex], label=_LABELS[ex])
+        ax.loglog(gf.index.values, gf.values, ":", color=_COL[ex], alpha=0.6)
+        s = _fit_slope(gt.index.values, gt.values)
+        ax.annotate(f"{ex}: fit {s:.2f}", xy=(gt.index.values[-1], gt.values[-1]),
+                    fontsize=7, color=_COL[ex])
+    ax.set_xlabel("$n$"); ax.set_ylabel("seconds (total)")
+    ax.set_title("End-to-end runtime (solid) and one-time floor (dotted)")
+    ax.grid(True, which="both", alpha=0.3)
+
+    fig.tight_layout()
+    fig.savefig(out_pdf)
+    print(f"wrote {out_pdf}")
+
+
+def plot_vs_m(df, out_pdf):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    matplotlib.rcParams["mathtext.fontset"] = "cm"
+    d = df[(df["example"] == "I") & df["m"].notna()]
+    if d.empty:
+        print("no m-sweep data; skipping vs-m plot")
+        return
+    fig, ax = plt.subplots(figsize=(6, 4.7))
+    for ycol, style, lab in [("time_per_iter", "o-", "per-iteration"),
+                             ("time_total", "s--", "total")]:
+        g = d.groupby("m")[ycol].median().sort_index()
+        ms, ts = g.index.values, np.maximum(g.values, 1e-9)
+        ax.loglog(ms, ts, style, label=f"{lab} (fit slope {_fit_slope(ms, ts):.2f})")
+    ax.set_xlabel("$m=\\dim S$"); ax.set_ylabel("seconds")
+    ax.set_title("Ex. I (dense exact Newton): runtime vs $m$ at fixed $n$")
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_pdf)
+    print(f"wrote {out_pdf}")
+
+
+# -----------------------------------------------------------------------------
+def _ints(s):
+    return [int(x) for x in s.split(",") if x.strip()]
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Runtime-scaling benchmark (Table 1 validation).")
+    ap.add_argument("--mode", choices=["n", "m", "both"], default="n")
+    ap.add_argument("--examples", default="I,II,III,IV")
+    ap.add_argument("--n-dense", default="250,500,1000,1500,2000,3000",
+                    help="n values for the O(n^3) dense examples I, II.")
+    ap.add_argument("--n-cheap", default="500,1000,2000,4000,8000",
+                    help="n values for the cheap examples III (flat) and IV (banded).")
+    ap.add_argument("--m-list", default="2,4,8,16,32,64", help="m values for the m-sweep (Ex. I).")
+    ap.add_argument("--m-sweep-n", type=int, default=1200, help="fixed n for the m-sweep.")
+    ap.add_argument("--seeds", default="0,1,2")
+    ap.add_argument("--bandwidth", type=int, default=2, help="half-bandwidth b for Ex. IV.")
+    ap.add_argument("--k-lo", type=int, default=4, help="low iteration cap for differencing.")
+    ap.add_argument("--k-hi", type=int, default=12, help="high iteration cap for differencing.")
+    ap.add_argument("--outdir", default="scaling_outputs")
+    ap.add_argument("--plot-only", action="store_true")
+    args = ap.parse_args()
+
+    os.makedirs(args.outdir, exist_ok=True)
+    csv_n = os.path.join(args.outdir, "scaling_vs_n.csv")
+    csv_m = os.path.join(args.outdir, "scaling_vs_m.csv")
+    seeds = _ints(args.seeds)
+    exs = [e.strip() for e in args.examples.split(",") if e.strip()]
+
+    if not args.plot_only and args.mode in ("n", "both"):
+        n_dense, n_cheap = _ints(args.n_dense), _ints(args.n_cheap)
+        grid = []
+        for ex in exs:
+            for n in (n_dense if ex in ("I", "II") else n_cheap):
+                for s in seeds:
+                    grid.append((ex, n, s, {"b": args.bandwidth}))
+        print(f"== n-sweep: {len(grid)} points x3 solves ==", flush=True)
+        sweep(grid, csv_n, k_lo=args.k_lo, k_hi=args.k_hi)
+
+    if not args.plot_only and args.mode in ("m", "both"):
+        grid = [("I", args.m_sweep_n, s, {"m": m}) for m in _ints(args.m_list) for s in seeds]
+        print(f"== m-sweep: {len(grid)} points x3 solves ==", flush=True)
+        sweep(grid, csv_m, k_lo=args.k_lo, k_hi=args.k_hi)
+
+    if os.path.exists(csv_n):
+        plot_vs_n(pd.read_csv(csv_n), os.path.join(args.outdir, "scaling_vs_n.pdf"))
+    if os.path.exists(csv_m):
+        plot_vs_m(pd.read_csv(csv_m), os.path.join(args.outdir, "scaling_vs_m.pdf"))
