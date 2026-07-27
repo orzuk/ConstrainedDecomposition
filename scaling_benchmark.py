@@ -23,9 +23,11 @@ to the core solver are needed.
 
 Examples (matching the paper):
   I   dense A, small fixed S            primal exact-Newton     per-iter Theta(n^3)
+  Id  dense A, small fixed S            primal Newton-CG        per-iter Theta(n^3)
   II  dense A, tridiagonal S^perp       dual   Newton-CG        per-iter Theta(n^3)
   III block-exchangeable (r blocks)     block-efficient         per-iter Theta(r^3) (flat in n)
   IV  banded A and S (bandwidth b)      primal Newton-CG        per-iter Theta(n b^2)
+  V   circulant A and S (m fixed)       FFT Newton              per-iter Theta(n log n)
 
 Usage (see run_scaling.sh for the cluster):
   python scaling_benchmark.py --mode n    --outdir scaling_outputs
@@ -48,9 +50,14 @@ import pandas as pd
 import constrained_decomposition_demo as demo          # time_solve, solve_primal/_dual/_block_efficient
 from constrained_decomposition_matrices import (
     make_random_spd, make_offdiag_pair_basis, make_banded_basis_coo, make_banded_spd,
-    make_banded_spd_bands,
+    make_banded_spd_bands, make_circulant_spd_first_col,
+    make_circulant_lag_basis_first_cols,
 )
-from constrained_decomposition_core import CholeskyBackend, spd_inverse
+from constrained_decomposition_core import (
+    CholeskyBackend, spd_inverse, circulant_eigs_from_first_col,
+    circulant_from_first_col, circulant_first_col_from_eigs,
+    phi_grad_hess_spd_circulant,
+)
 from banded_decomposition import constrained_decomposition_banded
 
 demo.verbose = False   # silence per-iteration solver logging during the sweep
@@ -60,6 +67,171 @@ def solve_banded(A, basis, b=2, **kwargs):
     """Adapter so the O(n b^2) banded solver matches the solve_fn(A, basis, **kw) API."""
     kwargs.pop("method", None)
     return constrained_decomposition_banded(A, basis, b, **kwargs)
+
+
+# -----------------------------------------------------------------------------
+# Circulant example (Table 1's O(n log n + N_cg (n log n + m n)) row).
+#
+# The mathematics is already in the core module: when A and every D_k are
+# symmetric circulant, M(x) = A - C(x) stays circulant, M = F* diag(mu) F, and
+# phi/grad/Hessian are exactly
+#     phi = -sum log mu,  g_k = sum_j lam_D[k,j] / mu_j,
+#     H_kl = sum_j lam_D[k,j] lam_D[l,j] / mu_j^2,
+# which is what constrained_decomposition_core.phi_grad_hess_spd_circulant
+# computes.  We call THAT function; nothing about the objective is reimplemented
+# here.  What is missing in the core module is an end-to-end DRIVER: the generic
+# `constrained_decomposition` (and hence `constrained_decomposition_circulant`)
+# runs its line search through `phi_only_spd`, which builds a dense C and takes a
+# dense Cholesky -- O(n^3) per backtrack -- and materialises dense B, C, M every
+# iteration, so the FFT path never shows through end to end.  The Newton loop
+# below is the banded_decomposition.py pattern (same structure as
+# `constrained_decomposition_banded`) applied to the FFT evaluator, so the whole
+# run is O(n log n) time and O(m n) memory.
+# -----------------------------------------------------------------------------
+class CirculantFirstColBasis:
+    """
+    Minimal stand-in for core's CirculantSymBasis.
+
+    `phi_grad_hess_spd_circulant` reads exactly two things off its basis
+    argument: `.lam_D` (the m x n array of FFT eigenvalues of the D_k) and
+    `.build_C_first_col(x)`.  CirculantSymBasis additionally materialises m
+    dense n x n matrices (core, CirculantSymBasis.__init__), i.e. O(m n^2)
+    memory, which caps n at a few thousand -- and its `dense_materialize=False`
+    branch still allocates one n x n zero matrix and lets SymBasis.__init__
+    overwrite self.m with 1.  This class stores only the m first columns and
+    their FFTs: O(m n).
+    """
+
+    def __init__(self, n, first_cols, name="circulant_lags"):
+        self.n = int(n)
+        self.name = name
+        self._d_first_cols = [np.asarray(v, dtype=float).ravel() for v in first_cols]
+        for v in self._d_first_cols:
+            if v.size != self.n:
+                raise ValueError("each first_col must have length n")
+        self.m = len(self._d_first_cols)
+        self._D_cols = np.stack(self._d_first_cols)               # (m, n)
+        lam = np.stack([circulant_eigs_from_first_col(v) for v in self._d_first_cols])
+        if np.max(np.abs(np.imag(lam))) < 1e-10:
+            lam = np.real(lam)                    # symmetric D_k => real spectra
+        self.lam_D = lam                          # (m, n)
+        self.is_circulant = True
+
+    @property
+    def d_first_cols(self):
+        return self._d_first_cols
+
+    def build_C_first_col(self, x):
+        x = np.asarray(x, dtype=float).ravel()
+        if x.size != self.m:
+            raise ValueError("x has wrong length for this basis")
+        return x @ self._D_cols                                   # O(m n)
+
+    def build_C(self, x):                          # only for the dense output
+        return circulant_from_first_col(self.build_C_first_col(x))
+
+
+def solve_circulant(a0, basis, tol=1e-10, max_iter=100, newton_damping=1e-12,
+                    armijo_alpha=1e-4, backtracking_factor=0.5, max_backtracks=60,
+                    initial_step=1.0, return_dense=False, **_ignored):
+    """
+    Newton on the circulant log-det objective, evaluated entirely by FFT.
+
+    `a0` is the first COLUMN of the circulant SPD matrix A (length n), so A is
+    never formed.  Each Newton step costs one order-2 call to
+    phi_grad_hess_spd_circulant -- one length-n FFT, O(n) for log det, O(m n) for
+    the gradient and O(m^2 n) for the m x m Hessian -- plus one order-1 call
+    (one more FFT) per backtracking step.
+    With m fixed (see build_example) that is Theta(n log n) per iteration.
+
+    The m x m Newton system is solved directly rather than by CG: Table 1's
+    N_cg factor multiplies the same O(n log n + m n) work, and at m = 4 exact
+    Newton is the N_cg <= m case, so the exponent in n under test is unchanged.
+
+    Returns the same dict shape as the banded solver: {"x", "info", ...}.
+    """
+    a0 = np.asarray(a0, dtype=float).ravel()
+    n = a0.size
+    A_col = a0.reshape(n, 1)          # phi_grad_hess_spd_circulant only reads A[:, 0]
+    m = basis.m
+
+    x = np.zeros(m, dtype=float)
+    phi, g, H, *_ = phi_grad_hess_spd_circulant(A_col, x, basis, order=2,
+                                                return_dense=False)
+    total_backtracks = 0
+    iters_done = 0
+    converged = False
+
+    for it in range(max_iter):
+        iters_done = it + 1
+        if float(np.max(np.abs(g))) < tol and it > 0:
+            converged = True
+            break
+
+        lam = newton_damping
+        d = None
+        for _ in range(10):
+            try:
+                Lh = np.linalg.cholesky(H + lam * np.eye(m))
+                d = np.linalg.solve(Lh.T, np.linalg.solve(Lh, -g))
+                break
+            except np.linalg.LinAlgError:
+                lam = max(10.0 * lam, 1e-12)
+        if d is None:
+            d = -g
+        gTd = float(g @ d)
+        if gTd >= 0:
+            d = -g
+            gTd = float(g @ d)
+
+        t = float(initial_step)
+        accepted = False
+        slack = 8.0 * np.finfo(float).eps * max(1.0, abs(phi))
+        for _ in range(max_backtracks):
+            total_backtracks += 1
+            x_try = x + t * d
+            try:
+                phi_try, _, _, *_ = phi_grad_hess_spd_circulant(
+                    A_col, x_try, basis, order=1, return_dense=False)
+            except np.linalg.LinAlgError:         # M(x_try) not SPD
+                t *= backtracking_factor
+                continue
+            # `slack` is the floating-point resolution of phi (= Theta(n), so it
+            # grows with n).  Without it, once the Newton decrement drops below
+            # that level the Armijo test compares two numbers that are equal to
+            # the last bit and passes or fails by luck; the backtrack count per
+            # iteration then jumped between 1 and 6 across sizes and made the
+            # differenced per-iteration timing non-monotone in n.  A step
+            # accepted through the slack moves x by ~1e-16 of its own size, so it
+            # cannot affect the solution.  (Same fix, same constant, as the
+            # block-efficient solver's line search in the core module.)
+            if phi_try <= phi + armijo_alpha * t * gTd + slack:
+                accepted = True
+                break
+            t *= backtracking_factor
+        if not accepted:
+            break
+
+        x = x_try
+        phi, g, H, *_ = phi_grad_hess_spd_circulant(A_col, x, basis, order=2,
+                                                    return_dense=False)
+
+    info = {"iters": iters_done, "backtracks": total_backtracks,
+            "converged": converged,
+            # g_k = tr(B D_k) exactly, so max|g| IS the optimality certificate
+            # "B lies in S^perp"; the identity A = B^{-1} + C holds to FFT
+            # roundoff by construction, since B^{-1} = M(x) = A - C(x).
+            "final_max_abs_trace": float(np.max(np.abs(g))),
+            "used_method": "circulant-fft-newton"}
+
+    out = {"x": x, "info": info}
+    if return_dense:                              # O(n^2), diagnostics only
+        c0 = basis.build_C_first_col(x)
+        lam_M = np.real(circulant_eigs_from_first_col(a0 - c0))
+        out["C"] = circulant_from_first_col(c0)
+        B = circulant_from_first_col(circulant_first_col_from_eigs(1.0 / lam_M))
+        out["B"] = 0.5 * (B + B.T)
+    return out
 
 
 # -----------------------------------------------------------------------------
@@ -116,6 +288,22 @@ def build_example(example, n, seed, b=2, r=5, m=None):
                     seen.add((i, j)); pairs.append((i, j))
         basis = make_offdiag_pair_basis(n, pairs=pairs)
         return A, basis, demo.solve_primal, dict(method="newton", auto_newton_cg=False), {"m": len(pairs)}
+    if example == "Id":                      # dense, small fixed S, Newton-CG
+        # Table 1's first row, O(n^3 + N_cg (n^3 + m n^2)), is the DENSE
+        # Newton-CG line, which no other example exercises: Ex. I is exact
+        # Newton and Ex. II is the dual.  Same input as Ex. I; the dense (not
+        # COO) basis sends `constrained_decomposition` down its explicit-B
+        # branch, i.e. one O(n^3) inverse per Newton step plus two dense
+        # products per CG step -- exactly the row being validated.
+        A = make_random_spd(n, seed=seed)
+        pairs = [(0, 1), (1, 2), (2, 3), (0, 3), (5, 7)]     # m = 5, fixed in n
+        basis = make_offdiag_pair_basis(n, pairs=pairs)
+        # cg_tol is tightened so CG runs its full m steps every time: Table 1's
+        # bound carries N_cg as an explicit factor, and letting N_cg vary with n
+        # (it did, between 1 and 3) contaminates the measured n-exponent.
+        return (A, basis, demo.solve_primal,
+                dict(method="newton-cg", auto_newton_cg=False, cg_tol=1e-12),
+                {"m": len(pairs)})
     if example == "II":                      # dense, tridiagonal S^perp, dual Newton-CG
         A = make_random_spd(n, seed=seed)
         bp = make_banded_basis_coo(n, b=1, include_diag=True)
@@ -139,6 +327,22 @@ def build_example(example, n, seed, b=2, r=5, m=None):
         return (A, basis, demo.solve_primal,
                 dict(method="newton-cg", cholesky_backend=CholeskyBackend("banded", bandwidth=b)),
                 {"b": b, "m": getattr(basis, "m", np.nan)})
+    if example == "V":                       # circulant A and S, FFT Newton
+        # m is FIXED at 4 (the cyclic lags 1, 2, 3, 5) and does NOT grow with n:
+        # Table 1's circulant bound is O(n log n + N_cg (n log n + m n)), so only
+        # a constant m isolates the n log n term and gives an expected exponent
+        # of 1 in n.  A short-support generator keeps A itself O(n) to store, so
+        # nothing in the run is quadratic and the sweep can reach n ~ 10^5.
+        # A's generator spans lags 0..6, i.e. it covers every basis lag, so all
+        # four coordinates of x are genuinely active at the optimum.
+        a0 = make_circulant_spd_first_col(n, support=6, seed=seed)
+        cols = make_circulant_lag_basis_first_cols(n, lags=(1, 2, 3, 5))
+        basis = CirculantFirstColBasis(n, cols)
+        # tol matches the other examples (demo's default is 1e-8); the reported
+        # certificate max_k |tr(B D_k)| is a sum of n FFT-accurate terms, so its
+        # absolute size drifts up with n even though it is ~1e-16 relatively.
+        return (a0, basis, solve_circulant, dict(return_dense=False, tol=1e-8),
+                {"m": basis.m})
     raise ValueError(f"unknown example {example}")
 
 
@@ -169,6 +373,14 @@ def measure_point(example, n, seed, b=2, r=5, m=None, k_lo=4, k_hi=12,
     points that never got out of the noise.
     """
     A, basis, solve_fn, kwargs, dims = build_example(example, n, seed, b=b, r=r, m=m)
+
+    # Warm-up, discarded.  The FIRST solve at a given size in a process pays for
+    # first-touch page faults on freshly allocated buffers (and a frequency ramp),
+    # which for the cheap examples is a factor of ~2: in a 3-seed sweep the seed
+    # that happened to run first at each n came out uniformly 2x slower than the
+    # other two, purely from measurement order.  One capped throwaway solve
+    # touches every buffer the timed runs will use.
+    _timed(solve_fn, A, basis, kwargs, max_iter=1, tol=0.0)
 
     sol, t_full = _timed(solve_fn, A, basis, kwargs)                # natural convergence
     iters = int(sol["info"].get("iters", 0)) or 1
@@ -278,14 +490,18 @@ def sweep(grid, out_csv, k_lo=4, k_hi=12):
 # Plotting
 # -----------------------------------------------------------------------------
 _LABELS = {"I": "Ex. I: dense, small $S$ (primal Newton)",
+           "Id": "Ex. I: dense, small $S$ (primal Newton-CG)",
            "II": "Ex. II: dense, tridiag $S^\\perp$ (dual Newton-CG)",
            "III": "Ex. III: block-invariant (block-efficient)",
            "IV": "Ex. IV: banded, $O(nb^2)$ solver",
            "IVg": "Ex. IV: banded, generic solver",
-           "IVb": "Ex. IV: banded, $O(nb^2)$ solver, large $n$"}
-_REF_N = {"I": 3, "II": 3, "III": 0, "IV": 1, "IVg": 0, "IVb": 1}  # per-iter n-slopes (Table 1)
-_COL = {"I": "C0", "II": "C1", "III": "C2", "IV": "C3", "IVg": "C7", "IVb": "C4"}
-_ORDER = ["I", "II", "III", "IV", "IVb", "IVg"]
+           "IVb": "Ex. IV: banded, $O(nb^2)$ solver, large $n$",
+           "V": "Ex. V: circulant, FFT solver ($m$ fixed)"}
+# per-iteration n-slopes claimed by Table 1
+_REF_N = {"I": 3, "Id": 3, "II": 3, "III": 0, "IV": 1, "IVg": 0, "IVb": 1, "V": 1}
+_COL = {"I": "C0", "Id": "C6", "II": "C1", "III": "C2", "IV": "C3",
+        "IVg": "C7", "IVb": "C4", "V": "C5"}
+_ORDER = ["I", "Id", "II", "III", "IV", "IVb", "IVg", "V"]
 
 
 def _fit_slope(x, y):
@@ -387,6 +603,12 @@ if __name__ == "__main__":
                     help="n values for the cheap examples III (flat) and IV (banded).")
     ap.add_argument("--n-huge", default="8000,16000,32000,64000,128000",
                     help="n values for Ex. IVb (banded, band storage, no dense output).")
+    ap.add_argument("--n-circ", default="1024,2048,4096,8192,16384,32768,65536,131072",
+                    help="n values for Ex. V (circulant, FFT). Powers of two keep the "
+                         "FFT cost a clean n log n and avoid large-prime blow-ups.")
+    ap.add_argument("--n-densecg", default="250,400,600,900,1200",
+                    help="n values for Ex. Id (dense Newton-CG). Must stay modest: the "
+                         "per-iteration cost is n^3 times the CG count.")
     ap.add_argument("--m-list", default="2,4,8,16,32,64", help="m values for the m-sweep (Ex. I).")
     ap.add_argument("--m-sweep-n", type=int, default=1200, help="fixed n for the m-sweep.")
     ap.add_argument("--seeds", default="0,1,2")
@@ -413,11 +635,13 @@ if __name__ == "__main__":
 
     if not args.plot_only and args.mode in ("n", "both"):
         n_dense, n_cheap = _ints(args.n_dense), _ints(args.n_cheap)
-        n_huge = _ints(args.n_huge)
+        n_huge, n_circ, n_densecg = _ints(args.n_huge), _ints(args.n_circ), _ints(args.n_densecg)
         grid = []
         for ex in exs:
             grid_for_ex = (n_dense if ex in ("I", "II")
-                           else n_huge if ex == "IVb" else n_cheap)
+                           else n_huge if ex == "IVb"
+                           else n_circ if ex == "V"
+                           else n_densecg if ex == "Id" else n_cheap)
             for n in grid_for_ex:
                 for s in seeds:
                     grid.append((ex, n, s, {"b": args.bandwidth}))

@@ -56,14 +56,16 @@ def load_shards(outdir, mode):
     return df
 
 # exponent Table 1 claims for the per-iteration cost as a function of n
-REF = {"I": 3, "II": 3, "III": 0, "IV": 1, "IVb": 1, "IVg": None}
+REF = {"I": 3, "Id": 3, "II": 3, "III": 0, "IV": 1, "IVb": 1, "IVg": None, "V": 1}
 NAME = {"I": "dense, small S (exact Newton)",
+        "Id": "dense, small S (Newton-CG)",
         "II": "dense, tridiag S-perp (dual Newton-CG)",
         "III": "group-invariant (block-efficient)",
         "IV": "banded, O(n b^2) solver",
         "IVb": "banded, O(n b^2) solver, band storage (large n)",
-        "IVg": "banded, generic solver (reference, no Table 1 claim)"}
-ORDER = ["I", "II", "III", "IV", "IVb", "IVg"]
+        "IVg": "banded, generic solver (reference, no Table 1 claim)",
+        "V": "circulant, FFT solver, m fixed (O(n log n))"}
+ORDER = ["I", "Id", "II", "III", "IV", "IVb", "IVg", "V"]
 
 
 def fit_slope(x, y):

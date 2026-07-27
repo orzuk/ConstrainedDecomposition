@@ -11,7 +11,9 @@ It should not contain solvers or plotting.
 
 
 import numpy as np
-from constrained_decomposition_core import SymBasis, block_reynolds_project
+from constrained_decomposition_core import (
+    SymBasis, block_reynolds_project, shift_to_spd_full_first_col,
+)
 
 
 
@@ -132,6 +134,57 @@ def make_banded_spd_bands(n: int, b: int, seed: int = 0, diag_boost: float = 5.0
         else:
             ab[k, :n - k] = v
     return ab
+
+def make_circulant_spd_first_col(n: int, support: int = 4, seed: int = 0,
+                                 min_eig: float = 0.5) -> np.ndarray:
+    """
+    First column of a symmetric circulant SPD matrix, in O(n) storage.
+
+    The generator has SHORT SUPPORT: only the lags 1..support (and their mirrors
+    n-1..n-support) are nonzero, so the matrix is also banded-plus-corners; the
+    circulant solver never needs the dense n x n form, which is what lets the
+    circulant sweep reach n ~ 10^5.  The diagonal entry is raised until the
+    smallest FFT eigenvalue equals `min_eig`, so the matrix is SPD and its
+    condition number stays bounded independently of n.
+
+    Returns the length-n first column c with A[i, j] = c[(i - j) mod n].
+    """
+    if n < 4:
+        raise ValueError("n must be >= 4 for the circulant example.")
+    rng = np.random.default_rng(seed)
+    k = int(min(support, (n - 1) // 2))
+    c = np.zeros(n, dtype=float)
+    c[0] = 1.0
+    lags = np.arange(1, k + 1)
+    vals = rng.standard_normal(k) / lags          # decaying, keeps A tame
+    for lag, v in zip(lags, vals):
+        c[lag] += v
+        c[n - lag] += v                           # symmetry: c[lag] == c[n-lag]
+    return shift_to_spd_full_first_col(c, eps=float(min_eig))
+
+
+def make_circulant_lag_basis_first_cols(n: int, lags=(1, 2, 3, 5)):
+    """
+    First columns of the symmetric circulant generators D_k = P^{lag} + P^{-lag}
+    (P the cyclic shift), i.e. the subspace S of circulant matrices supported on
+    the given cyclic lags.  Each D_k is traceless, so any nonzero element of
+    S = span(D_k) has eigenvalues summing to zero and is therefore NOT PSD:
+    S \\cap PSD = {0}, the paper's nondegeneracy condition, holds exactly.
+
+    Returned as a list of m length-n vectors (O(m n) storage, no n x n matrix).
+    """
+    cols = []
+    for lag in lags:
+        lag = int(lag) % n
+        if lag == 0:
+            raise ValueError("lag 0 (the identity) would violate S cap PSD = {0}.")
+        c = np.zeros(n, dtype=float)
+        c[lag] += 1.0
+        if (n - lag) % n != lag:                  # lag == n/2 hits itself twice
+            c[n - lag] += 1.0
+        cols.append(c)
+    return cols
+
 
 def make_offdiag_pair_basis(n: int, pairs):
     mats = []

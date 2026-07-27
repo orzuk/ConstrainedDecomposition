@@ -12,11 +12,13 @@
 # The phases are INDEPENDENT and each writes its own CSV shard, so submit them
 # as separate jobs and they run in parallel:
 #
-#   sbatch --job-name=main  run_scaling.sh main    # Ex. I, II, III, IV
-#   sbatch --job-name=huge  run_scaling.sh huge    # Ex. IVb: banded to n = 2.6e5
-#   sbatch --job-name=gen   run_scaling.sh gen     # Ex. IVg: generic solver (before/after)
-#   sbatch --job-name=msw   run_scaling.sh m       # the m-sweep
-#   sbatch --job-name=plot  run_scaling.sh plot    # after the others finish
+#   sbatch --job-name=main    run_scaling.sh main     # Ex. I, II, III, IV
+#   sbatch --job-name=huge    run_scaling.sh huge     # Ex. IVb: banded to n = 2.6e5
+#   sbatch --job-name=gen     run_scaling.sh gen      # Ex. IVg: generic solver (before/after)
+#   sbatch --job-name=circ    run_scaling.sh circ     # Ex. V:  circulant FFT, to n = 5.2e5
+#   sbatch --job-name=densecg run_scaling.sh densecg  # Ex. Id: dense primal Newton-CG
+#   sbatch --job-name=msw     run_scaling.sh m        # the m-sweep
+#   sbatch --job-name=plot    run_scaling.sh plot     # after the others finish
 #
 # Monitor:   squeue -u $USER ; tail -f scaling_<name>_<jobid>.out
 # Resumable: re-submitting continues from the CSV cache in scaling_outputs/.
@@ -31,6 +33,14 @@
 #   gen  - the OLD generic path on the same banded problem, kept only as the
 #          "before" curve. It is ~n^2.6 per iteration, so keep its n grid small
 #          or it will dominate the whole benchmark.
+#   circ - Ex. V, Table 1's circulant row O(n log n + N_cg (n log n + m n)).
+#          m is FIXED at 4, so the expected exponent in n is 1. Everything is
+#          FFT + O(m n) vectors, so the whole phase costs minutes, not hours,
+#          and the n grid is powers of two (clean FFT sizes).
+#   densecg - Ex. Id, Table 1's FIRST row O(n^3 + N_cg (n^3 + m n^2)), which no
+#          other phase exercises (Ex. I is exact Newton, Ex. II is the dual).
+#          Per-iteration cost is n^3 times the CG count, so the grid must stay
+#          modest and k_lo/k_hi are lowered to 2/8.
 
 PHASE="${1:-main}"
 
@@ -109,6 +119,16 @@ case "$PHASE" in
         --n-cheap 500,1000,2000,4000 \
         --seeds 0,1,2 --bandwidth 2 --outdir "$OUT"
     ;;
+  circ)
+    "$PY" scaling_benchmark.py --mode n --examples V --tag circ \
+        --n-circ 4096,8192,16384,32768,65536,131072,262144,524288 \
+        --seeds 0,1,2 --outdir "$OUT"
+    ;;
+  densecg)
+    "$PY" scaling_benchmark.py --mode n --examples Id --tag densecg \
+        --n-densecg 500,750,1000,1500,2000,3000 \
+        --seeds 0,1,2 --k-lo 2 --k-hi 8 --outdir "$OUT"
+    ;;
   m)
     "$PY" scaling_benchmark.py --mode m --tag msweep \
         --m-list 2,4,8,16,32,64,128 --m-sweep-n 1200 \
@@ -116,9 +136,11 @@ case "$PHASE" in
     ;;
   plot)
     "$PY" scaling_benchmark.py --plot-only --outdir "$OUT"
+    "$PY" make_paper_figure.py --outdir "$OUT"       # publication figure + slope table
+    "$PY" analyze_scaling.py --outdir "$OUT"         # PASS/FAIL against Table 1
     ;;
   *)
-    echo "unknown phase: $PHASE (expected main|huge|gen|m|plot)"; exit 1
+    echo "unknown phase: $PHASE (expected main|huge|gen|circ|densecg|m|plot)"; exit 1
     ;;
 esac
 

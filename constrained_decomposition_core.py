@@ -3083,20 +3083,20 @@ def block_constant_to_matrix(d, o, c, blocks):
     n = sum(len(b) for b in blocks)
     B = np.zeros((n, n))
 
+    # Vectorized: the entry-level Python loops below were O(n^2) *interpreted*
+    # operations, which dominated the one-time output cost (3.0 s at n = 4000)
+    # and made the iteration-differencing benchmark's floor unnecessarily large.
+    # Only constants are assigned, so this is bit-identical to the loops.
     for i, Ii in enumerate(blocks):
-        # Diagonal block
-        for a in Ii:
-            B[a, a] = d[i]
-            for b in Ii:
-                if a != b:
-                    B[a, b] = o[i]
+        Ii = np.asarray(Ii, dtype=int)
+        # Diagonal block: constant off-diagonal, then overwrite the diagonal
+        B[np.ix_(Ii, Ii)] = o[i]
+        B[Ii, Ii] = d[i]
         # Off-diagonal blocks
         for j in range(i + 1, r):
-            Ij = blocks[j]
-            for a in Ii:
-                for b in Ij:
-                    B[a, b] = c[i, j]
-                    B[b, a] = c[i, j]
+            Ij = np.asarray(blocks[j], dtype=int)
+            B[np.ix_(Ii, Ij)] = c[i, j]
+            B[np.ix_(Ij, Ii)] = c[i, j]
     return B
 
 
@@ -3313,7 +3313,23 @@ def constrained_decomposition_block_efficient(
 
         gTd = float(np.dot(grad, dx))
 
-        # Backtracking line search (same as original constrained_decomposition)
+        # Backtracking line search (same as original constrained_decomposition).
+        #
+        # The Armijo test must be compared against the floating-point resolution
+        # of phi, not against zero.  phi = -log det(B^{-1}) = Theta(n), so its
+        # roundoff level grows with n.  Once the Newton decrement -gTd drops
+        # below that level -- which happens as soon as the iteration has
+        # converged, and at a LARGER gradient value the larger n is -- the exact
+        # test "phi_try <= phi + 1e-4 t gTd" cannot be satisfied by any t until
+        # t*dx underflows relative to x, so the line search burns tens of extra
+        # objective evaluations per iteration.  That made the measured
+        # per-iteration cost grow with n (1 / 1 / 10 / 27 backtracks per
+        # iteration at n = 500 / 1000 / 2000 / 4000) even though every operation
+        # in the loop is O(m_G^3 + r^3) and independent of n.  Admitting the
+        # roundoff slack keeps the number of line-search evaluations O(1) in n.
+        # The slack (~1e-13 relative) is far below any decrease the solver can
+        # resolve, so accepted steps and the returned solution are unchanged.
+        phi_tol = 8.0 * np.finfo(float).eps * max(1.0, abs(phi))
         t = 1.0
         accepted = False
         for _ in range(60):  # max_backtracks=60
@@ -3325,7 +3341,7 @@ def constrained_decomposition_block_efficient(
                 t *= 0.5
                 continue
 
-            if phi_try <= phi + 1e-4 * t * gTd:  # Armijo condition
+            if phi_try <= phi + 1e-4 * t * gTd + phi_tol:  # Armijo condition
                 accepted = True
                 x = x_try
                 break
