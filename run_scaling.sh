@@ -9,8 +9,8 @@
 # Runtime-scaling benchmark for the algebraic examples (Referee #2).
 # Produces log-log runtime-vs-n and vs-m plots that validate Table 1.
 #
-# The phases are INDEPENDENT and write into the same resumable CSV cache, so
-# submit them as separate jobs and they run in parallel:
+# The phases are INDEPENDENT and each writes its own CSV shard, so submit them
+# as separate jobs and they run in parallel:
 #
 #   sbatch --job-name=main  run_scaling.sh main    # Ex. I, II, III, IV
 #   sbatch --job-name=huge  run_scaling.sh huge    # Ex. IVb: banded to n = 2.6e5
@@ -20,6 +20,8 @@
 #
 # Monitor:   squeue -u $USER ; tail -f scaling_<name>_<jobid>.out
 # Resumable: re-submitting continues from the CSV cache in scaling_outputs/.
+# Each phase writes its OWN shard scaling_vs_n__<tag>.csv, so phases can run
+# concurrently without clobbering one another; the plot phase merges all shards.
 #
 # Phase notes:
 #   main - Ex. I and II are dense O(n^3); n=3000 is the slow point.
@@ -92,23 +94,23 @@ mkdir -p "$OUT"
 
 case "$PHASE" in
   main)
-    "$PY" scaling_benchmark.py --mode n --examples I,II,III,IV \
+    "$PY" scaling_benchmark.py --mode n --examples I,II,III,IV --tag main \
         --n-dense 250,500,1000,1500,2000,3000 \
         --n-cheap 500,1000,2000,4000,8000 \
         --seeds 0,1,2 --bandwidth 2 --outdir "$OUT"
     ;;
   huge)
-    "$PY" scaling_benchmark.py --mode n --examples IVb \
+    "$PY" scaling_benchmark.py --mode n --examples IVb --tag huge \
         --n-huge 4000,8000,16000,32000,64000,128000,256000 \
         --seeds 0,1,2 --bandwidth 2 --outdir "$OUT"
     ;;
   gen)
-    "$PY" scaling_benchmark.py --mode n --examples IVg \
+    "$PY" scaling_benchmark.py --mode n --examples IVg --tag gen \
         --n-cheap 500,1000,2000,4000 \
         --seeds 0,1,2 --bandwidth 2 --outdir "$OUT"
     ;;
   m)
-    "$PY" scaling_benchmark.py --mode m \
+    "$PY" scaling_benchmark.py --mode m --tag msweep \
         --m-list 2,4,8,16,32,64,128 --m-sweep-n 1200 \
         --seeds 0,1,2 --outdir "$OUT"
     ;;

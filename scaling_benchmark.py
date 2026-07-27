@@ -192,6 +192,36 @@ def _mval(r):
     return int(mm)
 
 
+def load_shards(outdir, mode):
+    """
+    Merge every per-phase shard scaling_vs_<mode>__*.csv in outdir (plus a legacy
+    un-sharded scaling_vs_<mode>.csv, if present) into one DataFrame.
+    Later shards win on duplicate (example, n, seed, m) keys.
+    """
+    import glob
+    paths = sorted(glob.glob(os.path.join(outdir, f"scaling_vs_{mode}__*.csv")))
+    legacy = os.path.join(outdir, f"scaling_vs_{mode}.csv")
+    if os.path.exists(legacy):
+        paths.append(legacy)
+    frames = []
+    for p in paths:
+        try:
+            d = pd.read_csv(p)
+            if len(d):
+                frames.append(d)
+        except Exception as exc:
+            print(f"  warning: could not read {p}: {exc}")
+    if not frames:
+        return None
+    df = pd.concat(frames, ignore_index=True)
+    if "m" not in df:
+        df["m"] = np.nan
+    df = df.drop_duplicates(subset=["example", "n", "seed", "m"], keep="last")
+    print(f"merged {len(paths)} shard(s) -> {len(df)} rows, "
+          f"examples {sorted(df['example'].unique())}")
+    return df
+
+
 def sweep(grid, out_csv, k_lo=4, k_hi=12):
     rows = pd.read_csv(out_csv).to_dict("records") if os.path.exists(out_csv) else []
     done = {(r["example"], int(r["n"]), int(r["seed"]), _mval(r)) for r in rows}
@@ -330,12 +360,20 @@ if __name__ == "__main__":
     ap.add_argument("--k-lo", type=int, default=4, help="low iteration cap for differencing.")
     ap.add_argument("--k-hi", type=int, default=12, help="high iteration cap for differencing.")
     ap.add_argument("--outdir", default="scaling_outputs")
+    ap.add_argument("--tag", default=None,
+                    help="shard name for this phase's CSV (default: the example list). "
+                         "Concurrent phases MUST use different tags.")
     ap.add_argument("--plot-only", action="store_true")
     args = ap.parse_args()
 
     os.makedirs(args.outdir, exist_ok=True)
-    csv_n = os.path.join(args.outdir, "scaling_vs_n.csv")
-    csv_m = os.path.join(args.outdir, "scaling_vs_m.csv")
+    # Per-phase SHARD files.  Concurrent phases must not share one CSV: sweep()
+    # reads the whole file at start and rewrites it, so two jobs writing the same
+    # path race and the slower one's rows are silently clobbered.  Each phase
+    # writes its own shard; load_shards() merges them for plotting/analysis.
+    tag = args.tag or "-".join(e.strip() for e in args.examples.split(",") if e.strip())
+    csv_n = os.path.join(args.outdir, f"scaling_vs_n__{tag}.csv")
+    csv_m = os.path.join(args.outdir, f"scaling_vs_m__{tag}.csv")
     seeds = _ints(args.seeds)
     exs = [e.strip() for e in args.examples.split(",") if e.strip()]
 
@@ -357,7 +395,12 @@ if __name__ == "__main__":
         print(f"== m-sweep: {len(grid)} points x3 solves ==", flush=True)
         sweep(grid, csv_m, k_lo=args.k_lo, k_hi=args.k_hi)
 
-    if os.path.exists(csv_n):
-        plot_vs_n(pd.read_csv(csv_n), os.path.join(args.outdir, "scaling_vs_n.pdf"))
-    if os.path.exists(csv_m):
-        plot_vs_m(pd.read_csv(csv_m), os.path.join(args.outdir, "scaling_vs_m.pdf"))
+    dfn = load_shards(args.outdir, "n")
+    if dfn is not None:
+        merged = os.path.join(args.outdir, "scaling_vs_n.csv")
+        dfn.to_csv(merged, index=False)                 # merged view, for convenience
+        plot_vs_n(dfn, os.path.join(args.outdir, "scaling_vs_n.pdf"))
+    dfm = load_shards(args.outdir, "m")
+    if dfm is not None:
+        dfm.to_csv(os.path.join(args.outdir, "scaling_vs_m.csv"), index=False)
+        plot_vs_m(dfm, os.path.join(args.outdir, "scaling_vs_m.pdf"))

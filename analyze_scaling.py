@@ -24,8 +24,36 @@ should multiply by 2^p every time n doubles.
 import argparse
 import os
 
+import glob
+
 import numpy as np
 import pandas as pd
+
+
+def load_shards(outdir, mode):
+    """Merge every per-phase shard scaling_vs_<mode>__*.csv (plus a legacy
+    un-sharded scaling_vs_<mode>.csv) into one DataFrame."""
+    paths = sorted(glob.glob(os.path.join(outdir, f"scaling_vs_{mode}__*.csv")))
+    legacy = os.path.join(outdir, f"scaling_vs_{mode}.csv")
+    if os.path.exists(legacy):
+        paths.append(legacy)
+    frames = []
+    for p in paths:
+        try:
+            d = pd.read_csv(p)
+            if len(d):
+                frames.append(d)
+        except Exception as exc:
+            print(f"  warning: could not read {p}: {exc}")
+    if not frames:
+        return None
+    df = pd.concat(frames, ignore_index=True)
+    if "m" not in df:
+        df["m"] = np.nan
+    df = df.drop_duplicates(subset=["example", "n", "seed", "m"], keep="last")
+    print(f"merged {len(paths)} shard(s): {len(df)} rows, "
+          f"examples {sorted(df['example'].unique())}")
+    return df
 
 # exponent Table 1 claims for the per-iteration cost as a function of n
 REF = {"I": 3, "II": 3, "III": 0, "IV": 1, "IVb": 1, "IVg": None}
@@ -120,17 +148,25 @@ if __name__ == "__main__":
     ap.add_argument("--csv", default=None, help="explicit path to a vs-n CSV")
     args = ap.parse_args()
 
-    path = args.csv or os.path.join(args.outdir, "scaling_vs_n.csv")
-    if not os.path.exists(path):
-        raise SystemExit(f"no CSV at {path} -- did the sweep actually run?")
-    df = pd.read_csv(path)
-    print(f"read {path}: {len(df)} rows, "
-          f"examples {sorted(df['example'].unique())}\n")
+    if args.csv:
+        if not os.path.exists(args.csv):
+            raise SystemExit(f"no CSV at {args.csv}")
+        df = pd.read_csv(args.csv)
+        print(f"read {args.csv}: {len(df)} rows, "
+              f"examples {sorted(df['example'].unique())}\n")
+    else:
+        # merge every per-phase shard; concurrent phases each write their own
+        df = load_shards(args.outdir, "n")
+        if df is None:
+            raise SystemExit(
+                f"no scaling_vs_n*.csv in {args.outdir} -- did the sweep actually run?\n"
+                f"if a job printed results but wrote no CSV, recover them with:\n"
+                f"  python3 recover_from_log.py <job>.out --outdir {args.outdir}")
+        print()
     report(df)
 
-    mpath = os.path.join(args.outdir, "scaling_vs_m.csv")
-    if os.path.exists(mpath):
-        dm = pd.read_csv(mpath)
+    dm = load_shards(args.outdir, "m")
+    if dm is not None:
         print()
         print("=" * 100)
         print("Ex. I: cost vs m at fixed n")
