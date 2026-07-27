@@ -155,7 +155,19 @@ def _timed(solve_fn, A, basis, kwargs, max_iter=None, tol=None):
 # One data point: full solve (total time + recon + iters), plus two capped
 # solves to isolate per-iteration cost and the one-time floor by differencing.
 # -----------------------------------------------------------------------------
-def measure_point(example, n, seed, b=2, r=5, m=None, k_lo=4, k_hi=12):
+def measure_point(example, n, seed, b=2, r=5, m=None, k_lo=4, k_hi=12,
+                  min_signal=2.0, floor_frac=0.5, max_k=8192, time_budget=180.0):
+    """
+    One data point.  The per-iteration cost is isolated by differencing two
+    iteration-capped solves, but that only works when the DIFFERENCE clears the
+    timer noise.  For the cheap examples the true per-iteration cost can be
+    microseconds while the one-time floor is seconds, and a fixed k_hi=12 then
+    yields a difference dominated by noise (it produced negative times for the
+    group-invariant example).  k_hi is therefore raised adaptively until the
+    measured difference exceeds `min_signal` seconds, subject to `max_k` and
+    `time_budget`.  The achieved signal is recorded so the analysis can flag
+    points that never got out of the noise.
+    """
     A, basis, solve_fn, kwargs, dims = build_example(example, n, seed, b=b, r=r, m=m)
 
     sol, t_full = _timed(solve_fn, A, basis, kwargs)                # natural convergence
@@ -169,13 +181,35 @@ def measure_point(example, n, seed, b=2, r=5, m=None, k_lo=4, k_hi=12):
         recon = float(sol["info"].get("final_max_abs_trace", np.nan))
 
     _, t_lo = _timed(solve_fn, A, basis, kwargs, max_iter=k_lo, tol=0.0)
-    _, t_hi = _timed(solve_fn, A, basis, kwargs, max_iter=k_hi, tol=0.0)
+    # The differencing assumes the one-time floor is IDENTICAL in both runs.
+    # When the floor is large (a dense O(n^3) output) and the per-iteration cost
+    # is tiny, a few percent of run-to-run jitter in that floor swamps the
+    # signal, which is what corrupted the group-invariant points.  Demand that
+    # the signal be a decent fraction of the floor as well as absolutely large.
+    min_signal = max(min_signal, floor_frac * t_lo)
+    k = int(k_hi)
+    while True:
+        sol_hi, t_hi = _timed(solve_fn, A, basis, kwargs, max_iter=k, tol=0.0)
+        signal = t_hi - t_lo
+        if signal >= min_signal or k >= max_k or t_hi >= time_budget:
+            break
+        per_est = max(signal / max(k - k_lo, 1), 1e-9)
+        k_next = max(2 * k, int(k_lo + min_signal / per_est) + 1)
+        k = int(min(max_k, k_next))
+    k_hi = k
     per_iter = (t_hi - t_lo) / max(k_hi - k_lo, 1)
     floor = max(t_lo - k_lo * per_iter, 0.0)                        # one-time setup + dense output
+
+    # CG iterations, so the N_cg factor in Table 1's Newton-CG rows can be
+    # divided out; absent for the exact-Newton and block-efficient paths.
+    cg_hi = int(sol_hi["info"].get("cg_iters", 0) or 0)
 
     rec = {"example": example, "n": int(n), "seed": int(seed),
            "time_total": float(t_full), "iters": iters,
            "time_per_iter": float(per_iter), "time_floor": float(floor),
+           "k_lo": int(k_lo), "k_hi": int(k_hi), "signal": float(signal),
+           "cg_iters": cg_hi,
+           "time_per_cg": (float(per_iter) * max(k_hi, 1) / cg_hi) if cg_hi else np.nan,
            "recon": recon, "threads": int(_THREADS)}
     rec.update(dims)
     return rec

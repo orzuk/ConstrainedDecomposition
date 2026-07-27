@@ -1937,6 +1937,7 @@ def constrained_decomposition(
         H_BFGS = np.eye(m)
 
     total_backtracks = 0
+    total_cg_iters = 0
     iters_done = 0
 
     start_iter_time = time.perf_counter()
@@ -2030,6 +2031,7 @@ def constrained_decomposition(
                     print(f"{pfx}  [Precond] diag(H) range: [{np.min(diag_H):.2e}, {np.max(diag_H):.2e}], cond={cond_diag:.2e}")
 
             d, cg_info = cg_solve(mv, -g, tol=cg_tol, max_iter=min(cg_max_iter, max(10, m)), M_inv=M_inv, verbose=verbose)
+            total_cg_iters += int(cg_info.get("iters", 0))
 
             if verbose:
                 print(f"{pfx}  [CG] iters={cg_info['iters']} converged={cg_info['converged']} rel_res={cg_info['rel_res']:.2e}")
@@ -2108,6 +2110,9 @@ def constrained_decomposition(
         "converged": (max_trace < tol),
         "final_max_abs_trace": max_trace,
         "used_method": used_method,
+        # Table 1's Newton-CG bounds carry an explicit N_cg factor, so the CG
+        # count must be reported for the measured cost to be comparable to them.
+        "cg_iters": total_cg_iters,
     }
     if return_info:
         return B, C, x, info
@@ -2742,6 +2747,7 @@ def constrained_decomposition_dual(
     psi, g, H, B, Binv, L = _phi_grad_hess_dual(A, y, basis_perp, order=hess_order)
 
     total_backtracks = 0
+    total_cg_iters = 0
     iters_done = 0
 
     for it in range(max_iter):
@@ -2770,6 +2776,7 @@ def constrained_decomposition_dual(
                 return Hv(v) + lam * np.asarray(v, dtype=float)
 
             d, cg_info = cg_solve(mv, -g, tol=cg_tol, max_iter=min(cg_max_iter, max(10, p)))
+            total_cg_iters += int(cg_info.get("iters", 0))
 
             if verbose:
                 print(f"{pfx}  [CG] iters={cg_info['iters']} converged={cg_info['converged']} rel_res={cg_info['rel_res']:.2e}")
@@ -2839,6 +2846,7 @@ def constrained_decomposition_dual(
         "backtracks": total_backtracks,
         "converged": (final_max_abs_grad < tol) if g.size else True,
         "final_max_abs_grad": final_max_abs_grad,
+        "cg_iters": total_cg_iters,
     }
     if return_info:
         return B, C, y, basis_perp, info
