@@ -103,14 +103,22 @@ def report(df, col="time_per_iter"):
         if len(ns) < 3:
             notes.append("fewer than 3 sizes")
 
+        # The verdict is ONE-SIDED by design.  Table 1 states upper bounds that
+        # are proved, some of them deliberately loose, so a measured exponent at
+        # or below the tabulated one confirms the bound; only exceeding it is a
+        # failure.  A symmetric test would report a faster-than-guaranteed run
+        # as a defect, which inverts the meaning of an upper bound.
         if notes:
             verdict = "UNRELIABLE: " + "; ".join(notes)
         elif ref is None:
             verdict = "reference curve (no claim)"
-        elif abs(slope - ref) <= 0.25:
-            verdict = f"PASS (within 0.25 of {ref})"
+        elif slope <= ref + 0.25:
+            if slope < ref - 0.25:
+                verdict = f"PASS (below the {ref} bound by {ref - slope:.2f})"
+            else:
+                verdict = f"PASS (matches {ref})"
         else:
-            verdict = f"FAIL (off by {abs(slope - ref):.2f})"
+            verdict = f"FAIL (exceeds the {ref} bound by {slope - ref:.2f})"
         verdicts[ex] = verdict
         rng = f"{ns.min()}-{ns.max()}"
         rs = "-" if ref is None else str(ref)
