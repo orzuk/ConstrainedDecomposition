@@ -38,8 +38,8 @@ from analyze_scaling import load_shards, fit_slope, REF
 # --- style parameters -------------------------------------------------------
 # hue, marker, linestyle.  Marker+linestyle are the primary redundant encoding.
 STYLE = {
-    "IVb": ("#0072B2", "o", "-",  r"banded, $\Theta(nb^2)$ solver"),
-    "IV":  ("#0072B2", "o", "-",  r"banded, $\Theta(nb^2)$ solver"),
+    "IVb": ("#0072B2", "o", "-",  r"banded, $O(nb^2)$ solver"),
+    "IV":  ("#0072B2", "o", "-",  r"banded, $O(nb^2)$ solver"),
     "V":   ("#CC79A7", "v", "-",  r"circulant, FFT solver"),
     "I":   ("#D55E00", "s", "-",  r"dense, exact Newton"),
     "Id":  ("#56B4E9", "P", "-",  r"dense, primal Newton--CG"),
@@ -75,7 +75,7 @@ def _apply_style():
 
 def make_figure(df, out_pdf, out_png, col="time_per_iter"):
     plt = _apply_style()
-    fig, ax = plt.subplots(figsize=(5.5, 3.8))
+    fig, ax = plt.subplots(figsize=(5.5, 4.4))
 
     fits = {}
     present = [e for e in ORDER if not df[df["example"] == e].empty]
@@ -119,7 +119,10 @@ def make_figure(df, out_pdf, out_png, col="time_per_iter"):
     ax.set_ylabel(r"seconds per iteration")
     ax.grid(True, which="major", alpha=0.25, linewidth=0.5)
     ax.grid(True, which="minor", alpha=0.12, linewidth=0.4)
-    ax.legend(loc="upper left", handlelength=2.6)
+    # 7 entries do not fit inside the axes without covering the dense curves and
+    # their slope guides, so the legend goes below the plot in two columns.
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=2,
+              handlelength=2.4, fontsize=7.5, columnspacing=1.4, borderaxespad=0)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
 
