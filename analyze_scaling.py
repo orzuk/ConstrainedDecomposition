@@ -175,6 +175,29 @@ if __name__ == "__main__":
         print()
     report(df)
 
+    # Table 1's Newton-CG rows carry an explicit N_cg factor, so the cost per
+    # NEWTON iteration bundles the structural cost with however N_cg grows.
+    # Where the CG count was recorded, also fit the cost per CG iteration, which
+    # is what the inner term of those rows bounds.
+    if "time_per_cg" in df and df["time_per_cg"].notna().any():
+        print()
+        print("=" * 100)
+        print("PER-CG-ITERATION SCALING vs n   (Newton-CG examples only; N_cg divided out)")
+        print("=" * 100)
+        print(f"{'ex':<5}{'n range':<18}{'fit/CG':>8}{'fit/iter':>10}{'median N_cg':>13}")
+        print("-" * 100)
+        for ex in ORDER:
+            d = df[(df["example"] == ex) & df["time_per_cg"].notna()]
+            if d.empty:
+                continue
+            g = d.groupby("n")["time_per_cg"].median().sort_index()
+            gi = d.groupby("n")["time_per_iter"].median().sort_index()
+            ncg = d.groupby("n")["cg_iters"].median()
+            rng = f"{g.index.min()}-{g.index.max()}"
+            print(f"{ex:<5}{rng:<18}{fit_slope(g.index.values, g.values):>8.2f}"
+                  f"{fit_slope(gi.index.values, gi.values):>10.2f}"
+                  f"{ncg.median():>13.0f}")
+
     dm = load_shards(args.outdir, "m")
     if dm is not None:
         print()
