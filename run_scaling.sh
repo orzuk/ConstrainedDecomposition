@@ -45,8 +45,10 @@
 PHASE="${1:-main}"
 
 # --- HUJI cluster paths (same as run_demo.sh; edit if your setup differs) ---
-VENV="/sci/labs/orzuk/orzuk/my-python-venv/bin/activate"
-WORKDIR="/sci/labs/orzuk/orzuk/github/ConstrainedDecomposition"
+# Both are overridable from the environment, which matters when the lab share
+# is out of quota: CD_WORKDIR=$HOME/ConstrainedDecomposition sbatch run_scaling.sh <phase>
+VENV="${CD_VENV:-/sci/labs/orzuk/orzuk/my-python-venv/bin/activate}"
+WORKDIR="${CD_WORKDIR:-/sci/labs/orzuk/orzuk/github/ConstrainedDecomposition}"
 
 # Diagnostics FIRST, and no `set -e` until after the environment is resolved.
 # A previous version sourced the venv before echoing anything and ran under
