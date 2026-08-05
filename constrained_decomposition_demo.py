@@ -188,6 +188,11 @@ if __name__ == "__main__":
 
     # parameters
     parser.add_argument("--blocks", type=int, default=5, help="Number of blocks r for demo3.")
+    parser.add_argument("--demo3-tol", type=float, default=1e-8,
+                        help="Gradient tolerance for the demo3 block-efficient solver. "
+                             "1e-8 reproduces Figure 2 of the paper: it puts the exact zeros "
+                             "of B^{-1} below the 1e-10 threshold at which they are marked. "
+                             "Loosen it if a larger instance hits its precision floor.")
     parser.add_argument("--bandwidth4", type=int, default=2, help="Half-bandwidth b for demo4/5 banded A and S.")
     parser.add_argument("--bandwidth2", type=int, default=1, help="Half-bandwidth b for demo2 S^perp (b=1 => tridiag).")
 
@@ -234,60 +239,56 @@ if __name__ == "__main__":
 
         The values are scaled based on block sizes to ensure SPD for any n.
         """
-        rng = np.random.default_rng(seed)
         n = sum(len(blk) for blk in blocks)
         r = len(blocks)
         block_sizes = [len(blk) for blk in blocks]
         max_block_size = max(block_sizes)
 
-        A = np.zeros((n, n), dtype=float)
+        # The values below are the ones that produced Figure 2 of the paper.
+        # They are not diagonally dominant, but they are positive definite at
+        # the sizes used there.  The cross-block contribution to a row grows
+        # like n, so for large n they eventually lose positive definiteness;
+        # the two off-diagonal values are then halved until A is SPD, which
+        # leaves the paper's configuration untouched.
+        diag_vals = [2.0, 3.0, 2.0, 3.0, 2.0]
+        base_within, base_cross = 0.15, 0.5
 
-        # Scale values based on block sizes to ensure diagonal dominance (SPD)
-        # For row i in block bi:
-        #   off-diag sum = (block_sizes[bi] - 1) * within_val + sum_{bj != bi} block_sizes[bj] * cross_val
-        # We need diagonal > off-diag sum with margin
+        def assemble(within_val, cross_val):
+            A = np.zeros((n, n), dtype=float)
+            for blk in blocks:
+                for i in blk:
+                    for j in blk:
+                        if i != j:
+                            A[i, j] = within_val
+            for bi in range(r):
+                for bj in range(bi + 1, r):
+                    for i in blocks[bi]:
+                        for j in blocks[bj]:
+                            A[i, j] = cross_val
+                            A[j, i] = cross_val
+            for bi, blk in enumerate(blocks):
+                d = diag_vals[bi] if bi < len(diag_vals) else diag_vals[-1]
+                for i in blk:
+                    A[i, i] = d
+            return A
 
-        # Use relative values that scale with n
-        # Target: within_val and cross_val should be small relative to diagonal
-        total_other_blocks = n - max_block_size  # max cross-block contribution
-        within_contrib = max_block_size - 1  # max within-block contribution
-
-        # Set values so off-diagonal sum is ~50% of diagonal (visually clear but SPD)
-        base_diag = 1.0
-        within_val = 0.1 * base_diag / max(within_contrib, 1)  # ~10% from within-block
-        cross_val = 0.3 * base_diag / max(total_other_blocks, 1)  # ~30% from cross-blocks
-
-        # Varied diagonal per block for visual interest
-        diag_multipliers = [1.0, 1.2, 1.0, 1.2, 1.0]
-
-        # Within-block off-diagonal
-        for bi, blk in enumerate(blocks):
-            for i in blk:
-                for j in blk:
-                    if i != j:
-                        A[i, j] = within_val
-
-        # Cross-block values: ALL cross-blocks have the SAME value
-        for bi in range(r):
-            for bj in range(bi + 1, r):
-                for i in blocks[bi]:
-                    for j in blocks[bj]:
-                        A[i, j] = cross_val
-                        A[j, i] = cross_val
-
-        # Set diagonal with variation and margin for SPD
-        for bi, blk in enumerate(blocks):
-            mult = diag_multipliers[bi] if bi < len(diag_multipliers) else 1.0
-            for i in blk:
-                A[i, i] = base_diag * mult
-
+        scale = 1.0
+        while True:
+            A = assemble(scale * base_within, scale * base_cross)
+            try:
+                np.linalg.cholesky(A)
+                break
+            except np.linalg.LinAlgError:
+                scale *= 0.5
+                if scale < 1e-8:
+                    raise RuntimeError("cannot make demo3 A positive definite")
         return A
 
 
     def build_demo3_once():
         if not _demo3_cache["built"]:
-            # Use 5 blocks with slightly unequal sizes to avoid numerical degeneracy
-            # (Perfect symmetry when all blocks equal causes ill-conditioned Hessian)
+            # Equal blocks when n divides evenly, which is the configuration
+            # that produced Figure 2 of the paper.
             r = 5
             base_size = args.n3 // r
             remainder = args.n3 % r
@@ -295,10 +296,6 @@ if __name__ == "__main__":
             # Distribute remainder to first blocks
             for i in range(remainder):
                 block_sizes[i] += 1
-            # If perfectly divisible, break symmetry: first block +1, last block -1
-            if remainder == 0 and base_size > 1:
-                block_sizes[0] += 1
-                block_sizes[-1] -= 1
             blocks3 = []
             start = 0
             for sz in block_sizes:
@@ -331,7 +328,8 @@ if __name__ == "__main__":
         """Build for efficient block-level solver (O(r³) per iteration)."""
         A3, blocks3, active_blocks = build_demo3_once()
         # No basis needed - solver works directly with block parameters
-        return A3, None, {"blocks": blocks3, "active_blocks": active_blocks}
+        return A3, None, {"blocks": blocks3, "active_blocks": active_blocks,
+                          "tol": args.demo3_tol}
 
 
     # ============================================================

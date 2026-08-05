@@ -59,7 +59,8 @@ python constrained_decomposition_demo.py \
 ```
 
 **Output:** `demo_outputs/demo3_block_group_n25_color.png` (and a `_gray.png`
-companion). **Runtime:** a few seconds.
+companion). This reproduces the published figure pixel for pixel. **Runtime:** a
+few seconds.
 
 ### Figure 1 and Table 2: per-iteration cost against n
 
