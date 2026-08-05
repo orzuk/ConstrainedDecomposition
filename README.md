@@ -43,65 +43,72 @@ python finance_example.py --model mixed_fbm --n 200 --hmin 0.7 --hmax 0.71 --hre
 
 This repository includes all code needed to reproduce the figures and tables in the paper.
 
-### Figure 1: Mixed fBM Investment Value (3 strategies)
+### Figure 2: block-permutation invariant decomposition
 
-Computes optimal investment value $v_N^*$ for mixed fractional Brownian motion $S_t = W_t + \alpha B_t^H$ across Hurst parameters $H \in [0.5, 0.99]$, comparing three strategies: sum-observation, Markovian, and full-information.
-
-```bash
-python finance_example.py \
-    --model mixed_fbm \
-    --n 1000 \
-    --hmin 0.5 \
-    --hmax 1.0 \
-    --hres 0.01 \
-    --alpha 5.0 \
-    --strategy both \
-    --incremental
-```
-
-**Parameters:**
-- `--n 1000`: Matrix dimension (N=500 time steps, 2N×2N covariance matrix)
-- `--hmin 0.5 --hmax 1.0 --hres 0.01`: H values from 0.50 to 0.99 in steps of 0.01
-- `--alpha 5.0`: Weight of fBM component
-- `--strategy both`: Run both Markovian and full-information strategies (sum is always computed)
-- `--incremental`: Save results after each H value (allows resuming interrupted runs)
-
-**Output:**
-- Results: `results/all_results.csv`
-- Plots: `figs/mixed_fbm/`
-
-**Runtime:** ~2-4 hours on a standard laptop (Intel i7, 32GB RAM)
-
-To generate plots from cached results:
-```bash
-python finance_example.py --plot-all --plot-hmin 0.5 --plot-hmax 1.0
-```
-
-### Table 2 / Figure 2: Four Algebraic Examples (n=2000)
-
-Demonstrates the four computational regimes: small-$m$ primal, dual formulation, group-invariant, and banded structure.
+Solves one small block-permutation invariant instance (n = 25, r = 5 blocks) and
+draws the four heatmaps of the paper's Figure 2: the input `A`, the constraint
+component `C` in `S`, the precision `B` in `S^perp`, and the covariance `B^{-1}`.
+Red stars mark the block pairs excluded from `S`, on which `C` vanishes; red
+circles mark the block pairs on which `B^{-1}` vanishes exactly.
 
 ```bash
 python constrained_decomposition_demo.py \
-    --all \
-    --verbose \
-    --n1 2000 \
-    --n2 2000 \
-    --n3 2000 \
-    --n4 2000
+    --run demo3_block_group \
+    --n3 25 --blocks 5 \
+    --outdir demo_outputs
 ```
 
-**Parameters:**
-- `--n1 2000`: Example I (small S, primal Newton)
-- `--n2 2000`: Example II (dual Newton-CG, tridiagonal $S^\perp$)
-- `--n3 2000`: Example III (block-permutation invariant, 5 blocks)
-- `--n4 2000`: Example IV (banded A and S, bandwidth b=2)
+**Output:** `demo_outputs/demo3_block_group_n25_color.png` (and a `_gray.png`
+companion). **Runtime:** a few seconds.
 
-**Output:**
-- LaTeX table rows: `demo_outputs/latex_table_n2000_2000_2000_2000.tex`
-- Heatmap figures: `demo_outputs/demo*_n2000.png`
+### Figure 1 and Table 2: per-iteration cost against n
 
-**Runtime:** ~6-10 minutes on a standard laptop
+Sweeps each structural setting over a grid of matrix dimensions and isolates the
+per-iteration cost by running every solve under two iteration caps and
+differencing, so the one-time setup and output costs cancel. Three seeds per
+point; the reported value is the median.
+
+```bash
+# dense settings (I, Id, II) and the cheap ones (III, IV)
+python scaling_benchmark.py --mode n --examples I,Id,II,III,IV \
+    --n-dense 250,500,1000,1500,2000,3000 \
+    --n-densecg 500,750,1000,1500,2000,3000 \
+    --n-cheap 500,1000,2000,4000,8000 \
+    --tag main
+
+# band storage and circulant, which reach much larger n
+python scaling_benchmark.py --mode n --examples IVb,V \
+    --n-huge 4000,8000,16000,32000,64000,128000,256000 \
+    --n-circ 2048,4096,8192,16384,32768,65536,131072,262144,524288 \
+    --tag large
+
+# Figure 1 and the fitted exponents quoted in Table 2
+python make_paper_figure.py
+```
+
+Each phase writes its own CSV shard in `scaling_outputs/`; `make_paper_figure.py`
+merges them. **Concurrent phases must use different `--tag` values**, since a
+shard is read and rewritten whole.
+
+**Output:** `scaling_outputs/fig_scaling_vs_n.pdf`, `scaling_outputs/slope_table.tex`,
+and the raw measurements in `scaling_outputs/scaling_vs_n*.csv`.
+
+**Runtime:** hours on a single core, dominated by the dense dual example; the
+paper's runs used one core of a compute cluster with 32 GB per job. Pin the BLAS
+thread count to one before importing NumPy so the measured slopes reflect the
+algorithms rather than threading.
+
+### Mixed fBM finance experiments (not in the published version)
+
+These produced the fractional-Brownian-motion figures of an earlier draft, whose
+Section 4.1 was removed from the revised paper. The code is kept for reference.
+
+```bash
+python finance_example.py --model mixed_fbm --n 1000 \
+    --hmin 0.5 --hmax 1.0 --hres 0.01 --alpha 5.0 --strategy both --incremental
+```
+
+**Runtime:** ~2-4 hours on a standard laptop.
 
 ### Running on a Cluster (SLURM)
 
@@ -124,6 +131,9 @@ For large-scale computations:
 | `constrained_decomposition_demo.py` | Demo runner for the four algebraic examples |
 | `finance_example.py` | Mixed fBM finance application with parallel computation |
 | `toeplitz_solver.py` | Specialized Toeplitz solver exploiting 2×2 block structure |
+| `banded_decomposition.py` | Banded solver with O(n b^2) Hessian-vector products |
+| `scaling_benchmark.py` | Runtime-scaling sweep behind Figure 1 and Table 2 |
+| `make_paper_figure.py` | Builds Figure 1 and the fitted-exponent table from the sweep |
 
 ## Citation
 

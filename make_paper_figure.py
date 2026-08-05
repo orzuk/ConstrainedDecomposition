@@ -35,6 +35,11 @@ import pandas as pd
 
 from analyze_scaling import load_shards, fit_slope, REF
 
+# The generic dense-path solver on a banded instance is covered by Table 1's
+# Dense / Newton-CG row, O(n^3 + N_cg (n^3 + m n^2)), so it does carry an
+# n^3 claim even though analyze_scaling leaves it None.
+REF = dict(REF, IVg=3)
+
 # --- style parameters -------------------------------------------------------
 # hue, marker, linestyle.  Marker+linestyle are the primary redundant encoding.
 STYLE = {
@@ -42,10 +47,10 @@ STYLE = {
     "IV":  ("#0072B2", "o", "-",  r"banded, $O(nb^2)$ solver"),
     "V":   ("#CC79A7", "v", "-",  r"circulant, FFT solver"),
     "I":   ("#D55E00", "s", "-",  r"dense, exact Newton"),
-    "Id":  ("#56B4E9", "P", "-",  r"dense, primal Newton--CG"),
-    "II":  ("#009E73", "^", "-",  r"dense, dual Newton--CG"),
+    "Id":  ("#56B4E9", "P", "-",  r"dense, primal Newton-CG"),
+    "II":  ("#009E73", "^", "-",  r"dense, dual Newton-CG"),
     "III": ("#E69F00", "D", "-",  r"group-invariant"),
-    "IVg": ("#666666", "x", "--", r"banded, generic solver"),
+    "IVg": ("#666666", "x", "-",  r"banded, generic solver"),
 }
 ORDER = ["IVb", "IV", "V", "I", "Id", "II", "III", "IVg"]
 
@@ -65,7 +70,7 @@ def _apply_style():
         "axes.linewidth": 0.6,
         "xtick.major.width": 0.6,
         "ytick.major.width": 0.6,
-        "lines.linewidth": 1.6,
+        "lines.linewidth": 1.1,
         "lines.markersize": 4.5,
         "legend.frameon": False,
         "figure.dpi": 150,
@@ -75,7 +80,7 @@ def _apply_style():
 
 def make_figure(df, out_pdf, out_png, col="time_per_iter"):
     plt = _apply_style()
-    fig, ax = plt.subplots(figsize=(5.5, 4.4))
+    fig, ax = plt.subplots(figsize=(5.6, 4.0))
 
     fits = {}
     present = [e for e in ORDER if not df[df["example"] == e].empty]
@@ -94,10 +99,12 @@ def make_figure(df, out_pdf, out_png, col="time_per_iter"):
         ns, ts = ns[ok], ts[ok]
         colour, marker, ls, label = STYLE[ex]
         slope = fit_slope(ns, ts)
+        if abs(slope) < 5e-3:
+            slope = 0.0
         fits[ex] = (slope, ns.min(), ns.max(), len(d))
 
         ax.loglog(ns, ts, marker=marker, linestyle=ls, color=colour,
-                  label=f"{label} (fit {slope:.2f})",
+                  label=f"{label} ({slope:.2f})",
                   markerfacecolor="white", markeredgewidth=1.2, zorder=3)
 
         # guide line of exactly the exponent Table 1 claims
@@ -106,23 +113,31 @@ def make_figure(df, out_pdf, out_png, col="time_per_iter"):
             mid = len(ns) // 2
             anchor = ts[mid] / (ns[mid] ** ref)
             ax.loglog(ns, anchor * ns ** ref, ls=":", color=colour,
-                      linewidth=0.9, alpha=0.65, zorder=2)
+                      linewidth=1.6, alpha=0.9, zorder=2)
+            dy = -8 if ex == "IVg" else -1   # else it collides with Ex. I's
             ax.annotate(rf"$n^{{{ref}}}$", xy=(ns[-1], anchor * ns[-1] ** ref),
-                        xytext=(3, -1), textcoords="offset points",
+                        xytext=(3, dy), textcoords="offset points",
                         color=colour, fontsize=8, va="center")
         elif ref == 0:
             mid = len(ns) // 2
             ax.loglog(ns, np.full_like(ns, ts[mid]), ls=":", color=colour,
-                      linewidth=0.9, alpha=0.65, zorder=2)
+                      linewidth=1.6, alpha=0.9, zorder=2)
+            ax.annotate(r"$n^0$", xy=(ns[-1], ts[mid]),
+                        xytext=(3, -1), textcoords="offset points",
+                        color=colour, fontsize=8, va="center")
 
     ax.set_xlabel(r"matrix dimension $n$")
     ax.set_ylabel(r"seconds per iteration")
     ax.grid(True, which="major", alpha=0.25, linewidth=0.5)
     ax.grid(True, which="minor", alpha=0.12, linewidth=0.4)
     # 7 entries do not fit inside the axes without covering the dense curves and
-    # their slope guides, so the legend goes below the plot in two columns.
-    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=2,
-              handlelength=2.4, fontsize=7.5, columnspacing=1.4, borderaxespad=0)
+    # their slope guides.  Placing them in one column to the RIGHT rather than
+    # below keeps the figure short, and vertical space is what costs pages.
+    ax.set_xlim(right=2e6)
+    ax.legend(loc="lower right", bbox_to_anchor=(1.015, 0.015), ncol=1,
+              handlelength=2.2, fontsize=6.5, labelspacing=0.35,
+              borderaxespad=0.0, frameon=True, facecolor="white",
+              edgecolor="none", framealpha=1.0)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
 

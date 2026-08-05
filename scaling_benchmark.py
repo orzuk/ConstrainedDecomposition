@@ -327,6 +327,42 @@ def build_example(example, n, seed, b=2, r=5, m=None):
         return (A, basis, demo.solve_primal,
                 dict(method="newton-cg", cholesky_backend=CholeskyBackend("banded", bandwidth=b)),
                 {"b": b, "m": getattr(basis, "m", np.nan)})
+    if example == "IIIg":                    # same block-invariant instance, GENERIC dense solver
+        # Identical A, blocks and active pattern as Example III, but solved by the
+        # generic dense primal Newton-CG: the block-constant basis of S^G is
+        # materialised as m_G dense n x n matrices and no block reduction is used.
+        from constrained_decomposition_core import SymBasis
+        A, blocks, active = _build_block_group(n, r=r, seed=seed)
+        mats = []
+        for (i, j) in active:
+            D = np.zeros((n, n), dtype=float)
+            I = np.asarray(blocks[i]); J = np.asarray(blocks[j])
+            if i == j:
+                D[np.ix_(I, I)] = 1.0
+                D[I, I] = 0.0                     # zero diagonal
+            else:
+                D[np.ix_(I, J)] = 1.0
+                D[np.ix_(J, I)] = 1.0
+            mats.append(D)
+        basis = SymBasis(n=n, dense_mats=mats, name=f"block_const_active_m={len(mats)}")
+        return (A, basis, demo.solve_primal,
+                dict(method="newton-cg", auto_newton_cg=False),
+                {"r": r, "m_G": len(mats)})
+
+    if example == "Vg":                      # same circulant instance, GENERIC dense solver
+        # Identical A and lag basis as Example V, but both are materialised as
+        # dense n x n matrices and solved by the generic dense primal Newton-CG,
+        # so no FFT diagonalisation is used.
+        from constrained_decomposition_core import SymBasis
+        a0 = make_circulant_spd_first_col(n, support=6, seed=seed)
+        A = circulant_from_first_col(a0)
+        cols = make_circulant_lag_basis_first_cols(n, lags=(1, 2, 3, 5))
+        mats = [circulant_from_first_col(c) for c in cols]
+        basis = SymBasis(n=n, dense_mats=mats, name=f"circulant_lags_m={len(mats)}")
+        return (A, basis, demo.solve_primal,
+                dict(method="newton-cg", auto_newton_cg=False),
+                {"m": len(mats)})
+
     if example == "V":                       # circulant A and S, FFT Newton
         # m is FIXED at 4 (the cyclic lags 1, 2, 3, 5) and does NOT grow with n:
         # Table 1's circulant bound is O(n log n + N_cg (n log n + m n)), so only
