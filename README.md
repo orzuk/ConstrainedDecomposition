@@ -99,10 +99,11 @@ paper's runs used one core of a compute cluster with 32 GB per job. Pin the BLAS
 thread count to one before importing NumPy so the measured slopes reflect the
 algorithms rather than threading.
 
-### Mixed fBM finance experiments (not in the published version)
+### Additional finance application (not in paper): fractional Brownian motion
 
-These produced the fractional-Brownian-motion figures of an earlier draft, whose
-Section 4.1 was removed from the revised paper. The code is kept for reference.
+Computes the optimal investment value for mixed fractional Brownian motion
+`S_t = W_t + alpha * B_t^H` across Hurst parameters `H` in `[0.5, 1)`, comparing
+the sum-observation, Markovian and full-information strategies.
 
 ```bash
 python finance_example.py --model mixed_fbm --n 1000 \
@@ -138,4 +139,18 @@ For large-scale computations:
 
 ## Citation
 
-[Paper reference TBD]
+Y. Dolinsky and O. Zuk, *A Unique Inverse Decomposition of Positive Definite
+Matrices under Linear Constraints*, arXiv:2601.18662.
+<https://arxiv.org/abs/2601.18662>
+
+```bibtex
+@article{dolinsky2026unique,
+  title  = {A Unique Inverse Decomposition of Positive Definite Matrices under Linear Constraints},
+  author = {Dolinsky, Yan and Zuk, Or},
+  year   = {2026},
+  eprint = {2601.18662},
+  archivePrefix = {arXiv},
+  primaryClass  = {math.NA},
+  url    = {https://arxiv.org/abs/2601.18662}
+}
+```
