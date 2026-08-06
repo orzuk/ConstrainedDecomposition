@@ -60,6 +60,10 @@ def _apply_style():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     plt.rcParams.update({
+        # Type 3 is matplotlib's default and is rejected by SIAM and most
+        # publishers; 42 embeds TrueType subsets instead.
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
         "font.family": "serif",
         "mathtext.fontset": "cm",
         "font.size": 9,
