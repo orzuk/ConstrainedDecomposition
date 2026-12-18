@@ -137,7 +137,7 @@ def main():
             continue
         ax[0].loglog(nus, gains[i], ls=styles[i], color=colors[i], lw=1.5,
                      label=r"$\mathcal{H}=%.1f$" % h)
-    ax[0].set_ylim(0.02, 200)
+    ax[0].set_ylim(0.2, 200)
     ax[0].set_xlabel(r"$\nu$")
     ax[0].set_ylabel("gain")
     ax[0].legend(frameon=False, fontsize=8.5, ncol=2, loc="lower left",
