@@ -60,8 +60,8 @@ Fractional Gaussian noise covariance with Hurst parameter `H`, cost matrix
 `A = nu * tridiag(-1, 2, -1)`, `n = 200`. The script computes the matrix `U` of
 the bilinear triangular decomposition `Lambda = L + U + U A L` by the backward
 recursion (Algorithm 4.1) and draws the two panels: the gain
-`(1/2) log(det S_U / det Lambda)` against `nu`, and the weights `U[j, n]` of the
-increments in the position at the last time.
+`(1/2) log(det S_U / det Lambda)` against `nu`, and the entries `U[j, n]` of the last column of `U`, whose negatives are
+the weights of the increments in the position at the last time.
 
 ```bash
 python price_impact_example.py            # the figure
