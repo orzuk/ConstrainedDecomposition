@@ -10,6 +10,7 @@ $$A = B^{-1} + C, \quad B \in S^\perp, \quad C \in S$$
 - **Dual Newton solver** for small orthogonal complement $S^\perp$
 - **Group-invariant reduction** for symmetric problems
 - **Newton-CG with banded structure** for $O(nb^2)$ complexity
+- **Bilinear triangular decomposition** $\Lambda = L + U + UAL$ by direct $O(n^3)$ algorithms
 - **Finance application**: exponential utility maximization for mixed fBM
 
 ## Installation
@@ -42,11 +43,42 @@ python finance_example.py --model mixed_fbm --n 200 --hmin 0.7 --hmax 0.71 --hre
 ## Reproducing Paper Results
 
 This repository includes all code needed to reproduce the figures and tables in the paper.
+Figure and table numbers follow the revised version of the paper. In arXiv v2 the
+price-impact example is absent, the scaling figure is Figure 1 and the
+block-permutation figure is Figure 2.
 
-### Figure 2: block-permutation invariant decomposition
+| Paper item | Command | Runtime |
+|------------|---------|---------|
+| Figure 1 (price impact, Example 5.5) | `python price_impact_example.py` | seconds |
+| Figure 2 and Table 2 (cost against n), from the saved measurements | `python make_paper_figure.py` | seconds |
+| Figure 2 and Table 2, measured again | `scaling_benchmark.py` sweeps below, then `python make_paper_figure.py` | hours |
+| Figure 3 (block-permutation invariant decomposition) | `python constrained_decomposition_demo.py --run demo3_block_group --n3 25 --blocks 5 --outdir demo_outputs` | seconds |
+
+### Figure 1: trading with price impact (Example 5.5)
+
+Fractional Gaussian noise covariance with Hurst parameter `H`, cost matrix
+`A = nu * tridiag(-1, 2, -1)`, `n = 200`. The script computes the matrix `U` of
+the bilinear triangular decomposition `Lambda = L + U + U A L` by the backward
+recursion (Algorithm 4.1) and draws the two panels: the gain
+`(1/2) log(det S_U / det Lambda)` against `nu`, and the weights `U[j, n]` of the
+increments in the position at the last time.
+
+```bash
+python price_impact_example.py            # the figure
+python price_impact_example.py --check    # also the checks quoted in the example
+```
+
+**Output:** `price_impact_outputs/fig_price_impact.pdf` (and a `.png` preview),
+and the plotted gains in `price_impact_outputs/price_impact_gain.csv`. With
+`--check` the script also prints the range of the pivots of the backward
+elimination (Algorithm 4.2) over all plotted pairs and the largest difference
+between the two algorithms. **Runtime:** a few seconds; under a minute with
+`--check`.
+
+### Figure 3: block-permutation invariant decomposition
 
 Solves one small block-permutation invariant instance (n = 25, r = 5 blocks) and
-draws the four heatmaps of the paper's Figure 2: the input `A`, the constraint
+draws the four heatmaps of the paper's Figure 3: the input `A`, the constraint
 component `C` in `S`, the precision `B` in `S^perp`, and the covariance `B^{-1}`.
 Red stars mark the block pairs excluded from `S`, on which `C` vanishes; red
 circles mark the block pairs on which `B^{-1}` vanishes exactly.
@@ -62,7 +94,7 @@ python constrained_decomposition_demo.py \
 companion). This reproduces the published figure pixel for pixel. **Runtime:** a
 few seconds.
 
-### Figure 1 and Table 2: per-iteration cost against n
+### Figure 2 and Table 2: per-iteration cost against n
 
 Sweeps each structural setting over a grid of matrix dimensions and isolates the
 per-iteration cost by running every solve under two iteration caps and
@@ -83,12 +115,14 @@ python scaling_benchmark.py --mode n --examples IVb,V \
     --n-circ 2048,4096,8192,16384,32768,65536,131072,262144,524288 \
     --tag large
 
-# Figure 1 and the fitted exponents quoted in Table 2
+# Figure 2 and the fitted exponents quoted in Table 2
 python make_paper_figure.py
 ```
 
 Each phase writes its own CSV shard in `scaling_outputs/`; `make_paper_figure.py`
-merges them. **Concurrent phases must use different `--tag` values**, since a
+merges them. The measurements behind the paper are saved in
+`scaling_outputs/scaling_vs_n.csv`, so `python make_paper_figure.py` alone
+redraws the figure and the table without rerunning the sweeps. **Concurrent phases must use different `--tag` values**, since a
 shard is read and rewritten whole.
 
 **Output:** `scaling_outputs/fig_scaling_vs_n.pdf`, `scaling_outputs/slope_table.tex`,
@@ -134,8 +168,10 @@ For large-scale computations:
 | `finance_example.py` | Mixed fBM finance application with parallel computation |
 | `toeplitz_solver.py` | Specialized Toeplitz solver exploiting 2×2 block structure |
 | `banded_decomposition.py` | Banded solver with O(n b^2) Hessian-vector products |
-| `scaling_benchmark.py` | Runtime-scaling sweep behind Figure 1 and Table 2 |
-| `make_paper_figure.py` | Builds Figure 1 and the fitted-exponent table from the sweep |
+| `scaling_benchmark.py` | Runtime-scaling sweep behind Figure 2 and Table 2 |
+| `make_paper_figure.py` | Builds Figure 2 and the fitted-exponent table from the sweep |
+| `triangular_decomposition.py` | Bilinear triangular decomposition: backward elimination and its O(n^3) variant |
+| `price_impact_example.py` | Example 5.5 and Figure 1: trading with price impact |
 
 ## Citation
 

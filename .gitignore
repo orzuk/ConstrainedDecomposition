@@ -32,3 +32,6 @@ Thumbs.db
 figs/
 results/
 demo_outputs/
+
+# Output of price_impact_example.py
+price_impact_outputs/
